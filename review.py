@@ -25,6 +25,7 @@ REPORT_TOKENS = 393_216
 DEFAULT_THINKING_TOKENS = 65_536
 MAX_PROMPT_TOTAL = 4 * CONTEXT_WINDOW
 MAX_COMPLETION_TOTAL = 2 * REPORT_TOKENS
+MAX_FORMAT_RETRIES = 2
 ROOT = Path(".source")
 MAX_FILES = 640
 MAX_BATCHES = 16
@@ -437,6 +438,7 @@ class Budget:
         self.calls = 0
         self.leaves = 1
         self.prompts = {}
+        self.format_retries = 0
 
     def estimate(self, batch, size):
         # For follow-ups, the model's last measured prompt already includes the full PR.
@@ -460,6 +462,10 @@ class Truncated(ValueError):
         stage = "source selection" if schema is SELECT else "review"
         super().__init__(stage + " token limit reached")
         self.limit, self.prompt = limit, prompt
+
+
+class MalformedReply(ValueError):
+    """The provider envelope was valid, but the model's answer was not JSON."""
 
 
 def compact(value):
@@ -548,12 +554,17 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     require(message.get("role") == "assistant" and not message.get("tool_calls")
             and not message.get("function_call") and not message.get("refusal")
             and type(content) is str and content.strip(), "incomplete review response")
-    result = json.loads(content, object_pairs_hook=unique_object)
-    check_shape(result, SELECT if isinstance(result, dict) and "files" in result else schema)
-    require(auth.removeprefix("Bearer ") not in json.dumps(result, ensure_ascii=False), "invalid response")
     require((reasoning is not None and reasoning > 0)
             or (isinstance(message.get("reasoning_content"), str)
                 and bool(message["reasoning_content"].strip())), "unconfirmed thinking mode")
+    require(auth.removeprefix("Bearer ") not in content, "invalid response")
+    try:
+        result = json.loads(content, object_pairs_hook=unique_object)
+    except json.JSONDecodeError:
+        # Do not salvage fragments or replay arbitrary output to the next request.
+        raise MalformedReply("invalid model JSON") from None
+    check_shape(result, SELECT if isinstance(result, dict) and "files" in result else schema)
+    require(auth.removeprefix("Bearer ") not in json.dumps(result, ensure_ascii=False), "invalid response")
     return result, data["model"]
 
 
@@ -577,7 +588,8 @@ If a material caller, test, contract or implementation is missing, request exact
 excerpts before deciding. You may use further turns if needed. For a read request return ONLY
 the following JSON object with 1-14 entries. Choose paths from the index or the changed paths.
 Use version head or base and a literal line fragment up to 160 characters as anchor, or an empty
-anchor for the start. Request related files together. Never repeat a read or request a path
+anchor for the start. Prefer a short identifier over a long quoted code fragment. Request related
+files together. Never repeat a read or request a path
 outside the repository. Return a verdict only when ready. Do not include internal thoughts.
 Read request JSON schema: """
 
@@ -638,23 +650,43 @@ evidence is missing, otherwise pass with empty issues. Do not claim to have run 
 SEVERITY = {"pass": 0, "uncertain": 1, "block": 2}
 
 
-def discuss(ev, role, material, schema, budget, batch):
-    """One conversation per review. Only verified read requests are echoed to the model."""
-    history = []
-    seen = list(material.get("sources", []))
-    requested = set()
+def request_turn(role, material, schema, history, batch, budget):
+    """Retry only a malformed answer, preserving all validated reads and the same budget."""
+    limit = None
     while True:
         try:
-            row, _ = ask(role, material, schema, None, history=history, batch=batch, budget=budget)
+            row, _ = ask(role, material, schema, limit, history=history, batch=batch, budget=budget)
+            return row, material
+        except MalformedReply:
+            require(budget.format_retries < MAX_FORMAT_RETRIES, "invalid model JSON")
+            budget.format_retries += 1
+            print("Review retry " + compact(dict(reason="invalid_json", batch=batch,
+                  turn=1+len(history)//2, retry=budget.format_retries)), flush=True)
+            material = {**material, "reply_format": {
+                "attempt": budget.format_retries,
+                "instruction": "Your last answer was not valid JSON. Answer this turn again using "
+                    "one JSON object only. Keep all findings. Escape quotes and backslashes in "
+                    "strings. Use simple identifiers in anchors. No markdown or trailing commas."}}
         except Truncated as cut:
             # Only widen once when the provider reports more room than we estimated.
+            if limit is not None:
+                raise
             room = REPORT_TOKENS if cut.prompt is None else CONTEXT_WINDOW - cut.prompt - 1024
             wider = min(REPORT_TOKENS, room, budget.outputs)
             if wider <= cut.limit:
                 if cut.prompt is not None and room < cut.limit:
                     raise ContextFull("model input exceeds context") from None
                 raise
-            row, _ = ask(role, material, schema, wider, history=history, batch=batch, budget=budget)
+            limit = wider
+
+
+def discuss(ev, role, material, schema, budget, batch):
+    """One conversation per review. Only verified read requests are echoed to the model."""
+    history = []
+    seen = list(material.get("sources", []))
+    requested = set()
+    while True:
+        row, material = request_turn(role, material, schema, history, batch, budget)
         if "files" not in row:
             ev.verify(row, joint=schema is JOINT)
             return row
@@ -806,7 +838,7 @@ if __name__ == "__main__":
     except Exception as problem:
         # No API payloads, variable values, arbitrary Git errors or model output in public logs.
         message = str(problem) if isinstance(problem, ValueError) and str(problem) in (
-            "no new source evidence", "review budget exhausted", "model input exceeds context",
+            "invalid model JSON", "no new source evidence", "review budget exhausted", "model input exceeds context",
             "single source exceeds model context", "unexpected model", "incomplete review response", "could not verify public Git objects or base moved",
             "no change evidence", "manual review needed", "no verifiable repository context",
             "incomplete review", "incomplete cross-batch review", "citation outside inspected source", "stale source",
