@@ -102,6 +102,7 @@ jobs:
       - name: Run check suite
         working-directory: kernel
         run: |
+          ./verify source
           ./verify check
           if [[ $MODE == main ]]; then
               python3 -B verification/check_git_consumer.py https://github.com/zyw02/Tenon.git "$HEAD_SHA"

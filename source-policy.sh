@@ -2,7 +2,7 @@
 # Run before executing any project code. Keep the trusted dispatcher separate.
 set -euo pipefail
 control=$(cd -- "$(dirname -- "$0")" && pwd -P)
-for name in verify verification/suites.sh; do
+for name in verify verification/suites.sh verification/check_layout.py; do
     [[ -f $name && ! -L $name && ! -L verification ]]
     grep -Fxq -- "$(sha256sum "$name")" "$control/entrypoints.sha256" || {
         echo "Unapproved verification entry point: $name" >&2
@@ -12,9 +12,8 @@ done
 [[ -x verify ]]
 # The pre-migration published baseline can be checked during cutover. A new PR
 # must always deliver a platform-neutral tree, including the removal PR itself.
-if [[ $MODE == main && -f .github/workflows/ci.yml ]] &&
-    [[ $(sha256sum .github/workflows/ci.yml) == '197e603e90258dc018d8041c3bdf7eb55ba0fec08ace5aef7f45732a0c43ec22  .github/workflows/ci.yml' ]]; then
-    echo "Verifying pre-migration main"
+if [[ $MODE == main && $(git rev-parse 'HEAD^{tree}') == 1b58300736916f04e6f587bf26dc4ea15ab7da50 ]]; then
+    echo "Verifying the exact pre-migration source tree"
     exit 0
 fi
 git ls-files -z > "$RUNNER_TEMP/paths"

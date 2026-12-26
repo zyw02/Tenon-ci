@@ -13,5 +13,5 @@
 ## 维护
 
 - `checkout.sh` 校验来源、提交和合并树，`source-policy.sh` 检查源码目录及验证入口。工具版本与下载校验值见 `setup.sh`。
-- 修改源码中的 `verify` 或 `verification/suites.sh` 时，先在此仓评审并增补对应的 `sha256sum` 记录。旧版本完成切换后再移除其记录。
+- 修改源码中的 `verify`、`verification/suites.sh` 或 `verification/check_layout.py` 时，先在此仓评审并增补对应的 `sha256sum` 记录。旧版本完成切换后再移除其记录。
 - 控制分支更新后，维护者需要核对并更新合并端信任的提交号。仅来自该版本、对应本轮请求且完整通过的检查可用于合并。
