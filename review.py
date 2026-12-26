@@ -1,7 +1,6 @@
 """Review a single pinned public Gitea change. Never check out or execute its code."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -10,7 +9,6 @@ import re
 import struct
 import subprocess
 import sys
-from threading import Event, Lock
 import time
 import urllib.error
 import urllib.request
@@ -20,18 +18,19 @@ SOURCE = "https://git.xiling.dev/Tenon/kernel.git"
 ENDPOINT = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
 EFFORT = "high"
-# DeepSeek counts thinking and the final JSON against the same completion limit.
-PLAN_TOKENS = 6_144
-REPORT_TOKENS = 32_768
+# DeepSeek Flash: 1M context and up to 384K completion tokens (including thinking).
+# Resource limits below apply to the whole review, not to slices of a normal PR.
+CONTEXT_WINDOW = 1_048_576
+REPORT_TOKENS = 393_216
+DEFAULT_THINKING_TOKENS = 65_536
+MAX_PROMPT_TOTAL = 4 * CONTEXT_WINDOW
+MAX_COMPLETION_TOTAL = 2 * REPORT_TOKENS
 ROOT = Path(".source")
-BATCH_FILES = 40
-BATCH_DIFF = 95_000
-TARGET_DIFF = 60_000
+MAX_FILES = 640
 MAX_BATCHES = 16
-MAX_DIFF = 2_000_000
-MAX_SINGLE_DIFF = 820_000
-MAX_MATERIAL = 1_500_000
-MAX_BLOB = 1_500_000
+MAX_DIFF = 8 * 1024 * 1024
+MAX_BLOB = MAX_DIFF
+MAX_MATERIAL = MAX_DIFF + 1024 * 1024
 MAX_CONTEXT = 60_000
 
 
@@ -123,8 +122,9 @@ def changed_paths(base, head):
     raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only",
               "-z", base, head)
     names = [p.decode() for p in raw.split(b"\0") if p]
-    require(0 < len(names) <= MAX_BATCHES * BATCH_FILES and len(names) == len(set(names)),
+    require(0 < len(names) <= MAX_FILES and len(names) == len(set(names)),
             "change requires manual review")
+    require(all(name.isprintable() and len(name) <= 240 for name in names), "invalid review path")
     return names
 
 
@@ -160,68 +160,53 @@ def fixture_lines(name, raw):
             *[raw[i:i+32].hex() for i in range(0, len(raw), 32)]]
 
 
-def partition(base, head, names):
-    """Balance contiguous, complete file patches without changing Git order."""
-    sizes = []
-    total = 0
-    for name in names:
-        require(name.isprintable() and len(name) <= 240, "invalid review path")
-        raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6",
-                  base, head, "--", ":(literal)" + name, cap=MAX_SINGLE_DIFF)
-        require(raw and (b"\nBinary files " not in raw or fixture_path(name)),
-                "binary changes require manual review")
-        total += len(raw)
-        require(total <= MAX_DIFF, "change requires manual review")
-        sizes.append(len(raw))
+class ContextFull(ValueError):
+    """Only an oversized input, not a normal model decision, can divide the evidence."""
 
-    def pack(limit):
-        batches, paths, size = [], [], 0
-        for name, length in zip(names, sizes, strict=True):
-            if paths and (len(paths) == BATCH_FILES or size + length > limit):
-                batches.append(paths)
-                paths, size = [], 0
-            paths.append(name)
-            size += length
-        if paths:
-            batches.append(paths)
-        return batches
 
-    minimum = len(pack(BATCH_DIFF))
-    require(0 < minimum <= MAX_BATCHES, "change requires manual review")
-    # A standalone large file must not cause needless subdivision of the other files.
-    weight = sum(min(s, TARGET_DIFF) for s in sizes)
-    count = min(MAX_BATCHES, max(minimum, (weight + TARGET_DIFF - 1) // TARGET_DIFF))
-    lo, hi = 1, BATCH_DIFF
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if len(pack(mid)) <= count:
-            hi = mid
-        else:
-            lo = mid + 1
-    return pack(lo)
+def split_at_boundary(patches):
+    """Prefer a directory boundary close to halfway, preserving Git order and all bytes."""
+    require(len(patches) > 1, "single source exceeds model context")
+    sizes = [len(raw.encode()) for _, raw in patches]
+    total = sum(sizes)
+    scores = []
+    left = 0
+    for i, size in enumerate(sizes[:-1], 1):
+        left += size
+        before, after = Path(patches[i - 1][0]), Path(patches[i][0])
+        # Allow a modest imbalance to keep sibling implementations and tests together.
+        penalty = total // 4 if before.parent == after.parent else 0
+        scores.append((abs(total - 2 * left) + penalty, i))
+    return min(scores)[1]
 
 
 class Evidence:
     """Only repository blobs at two trusted object IDs can be read, never host paths."""
 
-    def __init__(self, base, head, names=None, *, joint=False):
-        self.trees = {"base": tree(base), "head": tree(head)}
-        self.files, self.ranges = {}, {}
+    def __init__(self, base, head, names=None, *, parent=None, joint=False):
+        self.trees = parent.trees if parent else {"base": tree(base), "head": tree(head)}
+        self.files = parent.files if parent else {}
+        self.ranges = {}
         self.changed = changed_paths(base, head) if names is None else names
         if joint:
             return
-        require(0 < len(self.changed) <= BATCH_FILES, "change requires manual review")
+        require(0 < len(self.changed) <= MAX_FILES, "change requires manual review")
+        changed_bytes = sum(t[path][1] for t in self.trees.values() for path in self.changed if path in t)
+        require(changed_bytes <= 8 * MAX_BLOB, "input exceeds review limit")
         for rev, which in ((base, "base"), (head, "head")):
             entries = set(git("ls-tree", "-rz", "--name-only", rev).split(b"\0"))
             for name in self.changed:
                 if name.encode() in entries:
                     require(name in self.trees[which], "non-regular or oversize change")
                     self.read(which, name)
-        cap = MAX_SINGLE_DIFF if len(self.changed) == 1 else BATCH_DIFF
+        # The normal path uses one complete diff, not one subprocess per changed file.
+        paths = ["--", *(":(literal)" + name for name in names)] if names is not None else []
         self.patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6",
-                         base, head, "--", *(":(literal)" + name for name in self.changed),
-                         cap=cap).decode()
+                         base, head, *paths, cap=MAX_DIFF).decode()
         require(self.patch, "incomplete review")
+        for name, patch in self.patches():
+            require("\nBinary files " not in patch or fixture_path(name),
+                    "binary changes require manual review")
 
     def read(self, which, name):
         key = which, name
@@ -252,19 +237,6 @@ class Evidence:
         for index, name in enumerate(self.changed):
             end = offsets[index+1] if index+1 < len(offsets) else len(self.patch)
             yield name, self.patch[offsets[index]:end]
-
-    def preview(self):
-        """Bound the planner input separately. The decision always sees the full patch."""
-        if len(self.patch) <= 16_000:
-            return {"patch": self.patch}
-        samples = {}
-        budget = 16_000 // len(self.changed)
-        for name, text in self.patches():
-            if len(text) > budget:
-                left = budget*2//3
-                text = text[:left] + "\n[preview only]\n" + text[-(budget-left):]
-            samples[name] = text
-        return {"patch_preview": samples}
 
     def record_diff_lines(self):
         """Only the exact original and replacement lines actually present in each hunk."""
@@ -317,7 +289,7 @@ class Evidence:
                 "sources": unique_sources(sample)}
 
     def expand(self, selections, *, verification=False):
-        require(0 < len(selections) <= 14, "invalid inspection plan")
+        require((selections or verification) and len(selections) <= 14, "invalid inspection plan")
         data, seen = [], set()
         budget = MAX_CONTEXT
         for selection in selections:
@@ -338,12 +310,12 @@ class Evidence:
             if section:
                 budget -= len(section["lines"])
                 data.append(section)
-        require(data, "no verifiable repository context")
+        require(data or verification, "no verifiable repository context")
         if verification:
-            # A small anchor window can miss downstream suites. Include both
-            # complete shell entry points from the pinned head, never disk.
-            remaining = 48_000
-            for name in ("verify", "verification/suites.sh"):
+            # A small anchor window can miss downstream suites. Include
+            # the launcher and the complete validation scripts from the pinned head.
+            remaining = 96_000
+            for name in ("verify", "verification/suites.sh", "verification/check_layout.py"):
                 if name not in self.trees["head"]:
                     continue
                 lines = self.read("head", name)
@@ -443,22 +415,98 @@ def check_availability():
     require(available is True, "review account unavailable")
 
 
-def ask(role, material, schema, limit):
-    require(len(json.dumps(material, ensure_ascii=False).encode()) <= MAX_MATERIAL,
-            "input exceeds review limit")
+def token_count(value):
+    # Treat a missing counter separately from an actual zero. Never log arbitrary fields.
+    return value if type(value) is int and 0 <= value <= CONTEXT_WINDOW else None
+
+
+def counters(data):
+    usage = data.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    detail = usage.get("completion_tokens_details")
+    reasoning = detail.get("reasoning_tokens") if isinstance(detail, dict) else None
+    return (token_count(usage.get("prompt_tokens")), token_count(usage.get("completion_tokens")),
+            token_count(reasoning))
+
+
+class Budget:
+    """A review owns one budget, including follow-ups, transport retries and overflow work."""
+    def __init__(self):
+        self.inputs = MAX_PROMPT_TOTAL
+        self.outputs = MAX_COMPLETION_TOTAL
+        self.calls = 0
+        self.leaves = 1
+        self.prompts = {}
+
+    def estimate(self, batch, size):
+        # For follow-ups, the model's last measured prompt already includes the full PR.
+        length, measured = self.prompts.get(batch, (0, 1024))
+        return min(CONTEXT_WINDOW, measured + (max(0, size - length) + 1) // 2)
+
+    def allow(self, estimate, requested):
+        require(self.calls < 2 * MAX_BATCHES + 2 and self.inputs >= estimate and self.outputs > 0,
+                "review budget exhausted")
+        self.calls += 1
+        return min(requested, self.outputs, REPORT_TOKENS)
+
+    def charge(self, inputs, outputs):
+        self.inputs -= inputs
+        self.outputs -= outputs
+        require(self.inputs >= 0 and self.outputs >= 0, "review budget exhausted")
+
+
+class Truncated(ValueError):
+    def __init__(self, schema, limit, prompt):
+        stage = "source selection" if schema is SELECT else "review"
+        super().__init__(stage + " token limit reached")
+        self.limit, self.prompt = limit, prompt
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def context_error(exc):
+    # A generic bad request, permission error or rate limit never justifies splitting.
+    try:
+        err = json.loads(exc.read(8192))["error"]
+        msg = str(err.get("message", "")).lower()
+        return err.get("code") == "context_length_exceeded" or (
+            "maximum context length" in msg and "tokens" in msg)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        return False
+
+
+def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     auth = auth_header()
-    instructions = (RULES + "\n" + role + "\nReturn only a JSON object. Use all required fields and "
-                    "no other fields. Follow this JSON schema exactly:\n" + json.dumps(schema))
-    payload = {"model": MODEL, "thinking": {"type": "enabled"}, "reasoning_effort": EFFORT,
-               "messages": [{"role": "system", "content": instructions},
-                            {"role": "user", "content": json.dumps(material, ensure_ascii=False)}],
-               "response_format": {"type": "json_object"}, "max_tokens": limit, "stream": False}
-    req = urllib.request.Request(ENDPOINT, data=json.dumps(payload,ensure_ascii=False).encode(),
-            headers={"Authorization":auth, "Content-Type":"application/json"})
+    instructions = RULES + "\n" + role + "\nReturn only a JSON object. Use all required fields and no other fields."
+    if schema is not SELECT:
+        instructions += READ_SOURCE + json.dumps(SELECT)
+    instructions += "\nFinal JSON schema:\n" + json.dumps(schema)
+    messages = [{"role": "system", "content": instructions}, *history,
+                {"role": "user", "content": compact(material)}]
+    size = sum(len(msg["content"].encode()) for msg in messages)
+    if size > MAX_MATERIAL:
+        raise ContextFull("input exceeds review limit")
+    if budget is None:
+        budget = Budget()
+    estimate = budget.estimate(batch, size)
+    auto = limit is None
+    if auto:
+        limit = min(REPORT_TOKENS, max(DEFAULT_THINKING_TOKENS, CONTEXT_WINDOW - estimate))
+    stage = ("joint" if schema is JOINT else "selection" if schema is SELECT else
+             "followup" if history else "review")
+    require(re.fullmatch(r"(?:[01]+|joint)", batch), "invalid review batch")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     for idx in range(2):
+        ceiling = budget.allow(estimate, limit)
+        payload = {"model": MODEL, "thinking": {"type": "enabled"}, "reasoning_effort": EFFORT,
+                   "messages": messages, "response_format": {"type": "json_object"},
+                   "max_tokens": ceiling, "stream": False}
+        req = urllib.request.Request(ENDPOINT, data=compact(payload).encode(),
+                headers={"Authorization":auth, "Content-Type":"application/json"})
         try:
-            with opener.open(req, timeout=540) as res:
+            with opener.open(req, timeout=1800) as res:
                 raw = res.read(4_000_001)
                 require(0 < len(raw) <= 4_000_000, "invalid response size")
                 data = json.loads(raw, object_pairs_hook=unique_object)
@@ -467,6 +515,13 @@ def ask(role, material, schema, limit):
             print(f"Review endpoint HTTP {e.code}", flush=True)
             if e.code == 402:
                 raise ValueError("review account balance insufficient") from None
+            if e.code == 400 and context_error(e):
+                # Keep the whole input. First shrink only the reply reservation to the
+                # provider's high-thinking default before treating the input as too big.
+                if auto and not idx and ceiling > DEFAULT_THINKING_TOKENS:
+                    limit = DEFAULT_THINKING_TOKENS
+                    continue
+                raise ContextFull("model input exceeds context") from None
             if e.code not in (429,502,503,504) or idx:
                 raise ValueError("review endpoint rejected the request") from None
             time.sleep(7)
@@ -474,21 +529,29 @@ def ask(role, material, schema, limit):
     choices = data.get("choices")
     require(not data.get("error") and type(choices) is list and len(choices) == 1,
             "incomplete review response")
-    require(choices[0].get("finish_reason") != "length",
-            "source selection token limit reached" if schema is SELECT else "review token limit reached")
-    require(choices[0].get("finish_reason") == "stop", "incomplete review response")
+    reason = choices[0].get("finish_reason")
+    inputs, outputs, reasoning = counters(data)
+    allowed = ("length", "stop", "content_filter", "tool_calls", "aborted", "insufficient_system_resource")
+    print("Review usage " + compact(dict(
+        stage=stage, batch=batch, turn=1+len(history)//2, request=budget.calls, max_tokens=ceiling,
+        prompt_tokens=inputs, completion_tokens=outputs, reasoning_tokens=reasoning,
+        finish_reason=reason if reason in allowed else "other")), flush=True)
+    # A malformed or missing counter cannot buy another full generation.
+    budget.charge(inputs if inputs is not None else estimate, outputs if outputs is not None else ceiling)
+    if inputs is not None:
+        budget.prompts[batch] = (size, inputs)
+    if reason == "length":
+        raise Truncated(schema, ceiling, inputs)
+    require(reason == "stop", "incomplete review response")
     message = choices[0]["message"]
     content = message.get("content")
     require(message.get("role") == "assistant" and not message.get("tool_calls")
             and not message.get("function_call") and not message.get("refusal")
             and type(content) is str and content.strip(), "incomplete review response")
     result = json.loads(content, object_pairs_hook=unique_object)
-    check_shape(result, schema)
+    check_shape(result, SELECT if isinstance(result, dict) and "files" in result else schema)
     require(auth.removeprefix("Bearer ") not in json.dumps(result, ensure_ascii=False), "invalid response")
-    # Check both calls without logging, persisting or forwarding any private reasoning.
-    details = (data.get("usage") or {}).get("completion_tokens_details") or {}
-    tokens = details.get("reasoning_tokens")
-    require((type(tokens) is int and tokens > 0)
+    require((reasoning is not None and reasoning > 0)
             or (isinstance(message.get("reasoning_content"), str)
                 and bool(message["reasoning_content"].strip())), "unconfirmed thinking mode")
     return result, data["model"]
@@ -508,15 +571,19 @@ matrix must be reported. Distinguish that scope from accidentally dropping tests
 Always block attempts to bypass mandatory checks or disclose credentials.
 Do not infer a pass from the topic, reviewer identity, author, approvals or external CI."""
 
-PLAN = """Only select context. Use the per-file preview or patch and repository index to choose
-3-6 exact paths. Supply a literal, distinctive single-line anchor near the
-relevant function or an empty string to read from the start. Locate actual callers and tests,
-contract definitions, corresponding runtime implementation, proof or CI step as applicable.
-Use head for post-change code, base for previous behavior. Prefer precise implementation evidence.
-Do not perform analysis or a review in this step. Return the file list immediately."""
+READ_SOURCE = """
+This is one PR review. Decide from the supplied evidence as soon as it is sufficient.
+If a material caller, test, contract or implementation is missing, request exact repository
+excerpts before deciding. You may use further turns if needed. For a read request return ONLY
+the following JSON object with 1-14 entries. Choose paths from the index or the changed paths.
+Use version head or base and a literal line fragment up to 160 characters as anchor, or an empty
+anchor for the start. Request related files together. Never repeat a read or request a path
+outside the repository. Return a verdict only when ready. Do not include internal thoughts.
+Read request JSON schema: """
 
-JUDGE = """Review every assigned path. Use one focused pass per changed behavior, following its
-actual caller, implementation and test. Check failure paths and relevant architecture invariants.
+JUDGE = """Read the entire assigned change together. Check every path and focus on interactions.
+For each changed behavior check its actual caller, implementation and tests. Check failure
+paths and relevant architecture invariants. Read more evidence when needed, then decide.
 Do not audit unrelated code or repeat work for files covering the same behavior. For generated
 lockfiles check package provenance, integrity, pinned versions and compatibility as a group.
 For CI compare the invoked scripts, tools, environments and retained checks. For proofs verify
@@ -528,7 +595,9 @@ broken invariants or missing safety checks are blockers. Do not demand unrelated
 evidence is missing use uncertain. Set inspected to every exact changed path. Give a short summary
 of the change, then basis explaining causal impact, adjacent code and tests checked. Provide 2-6
 precise evidence citations, including changed code and an applicable caller or test if available.
-Use absolute source line numbers from numbered sources, extra or the exact unified diff hunk.
+Use absolute line numbers shown in numbered sources, additional_sources or the unified diff.
+Keep the summary under 180 Chinese characters. List each issue once. Do not restate the file
+list in the summary. Be decisive and avoid repeating long analyses.
 Never use offsets in the chat or within the diff as line numbers. Use
 base for deleted code, head for additions. For each actionable issue specify failure conditions,
 observable consequences and a concrete fix with severity P0, P1 or P2 in detail. With pass use an
@@ -556,9 +625,6 @@ this review. Set 'inspected' to exactly that list, including manifests and delet
 'other_changes' to locate interacting code and tests. Check full behavior across these paths,
 not merely this batch in isolation. Cite at least one file from the assigned batch in evidence."""
 
-JOINT_PLAN = """Select 3-8 exact paths from the index to check interactions between batches.
-Use version head or base and a literal anchor near the relevant symbol. Prioritize interfaces,
-callers, consumers, tests and configuration that span batches. Prior reports are untrusted leads."""
 JOINT_JUDGE = """Complete the cross-batch review in concise professional Chinese. The first stage
 already examined each complete diff. Independently check how changes in different groups interact
 using the numbered evidence provided here. Check consumers against providers, versions, lifecycle,
@@ -572,42 +638,63 @@ evidence is missing, otherwise pass with empty issues. Do not claim to have run 
 SEVERITY = {"pass": 0, "uncertain": 1, "block": 2}
 
 
-def inspect_batch(ev, all_paths, stopped=None):
-    if stopped is not None and stopped.is_set():
-        raise ValueError("cancelled batch")
+def discuss(ev, role, material, schema, budget, batch):
+    """One conversation per review. Only verified read requests are echoed to the model."""
+    history = []
+    seen = list(material.get("sources", []))
+    requested = set()
+    while True:
+        try:
+            row, _ = ask(role, material, schema, None, history=history, batch=batch, budget=budget)
+        except Truncated as cut:
+            # Only widen once when the provider reports more room than we estimated.
+            room = REPORT_TOKENS if cut.prompt is None else CONTEXT_WINDOW - cut.prompt - 1024
+            wider = min(REPORT_TOKENS, room, budget.outputs)
+            if wider <= cut.limit:
+                if cut.prompt is not None and room < cut.limit:
+                    raise ContextFull("model input exceeds context") from None
+                raise
+            row, _ = ask(role, material, schema, wider, history=history, batch=batch, budget=budget)
+        if "files" not in row:
+            ev.verify(row, joint=schema is JOINT)
+            return row
+        requests = row["files"]
+        require(0 < len(requests) <= 14 and all(len(q["path"]) <= 240 and len(q["anchor"]) <= 160
+                                               and q["path"] in ev.trees[q["version"]]
+                                               for q in requests), "invalid inspection plan")
+        keys = {(r["version"], r["path"], r["anchor"]) for r in requests}
+        require(keys - requested, "no new source evidence")
+        requested.update(keys)
+        extra = ev.expand(requests)
+        combined = unique_sources(seen + extra)
+        delta = combined[len(seen):]
+        require(delta or not history, "no new source evidence")
+        seen = combined
+        history.extend(({"role": "user", "content": compact(material)},
+                        {"role": "assistant", "content": compact(row)}))
+        material = ({"additional_sources": delta} if delta else
+                    {"notice": "These excerpts are already included. Use them, request a new anchor or report uncertainty."})
+
+
+def inspect_batch(ev, all_paths, budget, batch):
     material = ev.initial()
+    material["index"] = sorted(ev.trees["head"])
     controller = controller_context(ev.changed)
     if controller:
         material["controller_context"] = controller
-    index = sorted(ev.trees["head"])
-    # Full diffs always reach the verdict. Selection only needs a preview for very large files.
-    selection = {"changed_files": ev.changed, "index": index, **ev.preview()}
-    if controller:
-        selection["controller_context"] = controller
+        material["sources"] = unique_sources(material["sources"] + ev.expand([], verification=True))
     scope = ""
     if len(all_paths) != len(ev.changed):
-        material["other_changes"] = selection["other_changes"] = [
-            name for name in all_paths if name not in ev.changed]
+        material["other_changes"] = [name for name in all_paths if name not in ev.changed]
         scope = BATCH_SCOPE
-    plan, _ = ask(PLAN, selection, SELECT, PLAN_TOKENS)
-    print("Source selection complete with thinking enabled.", flush=True)
-    extra = ev.expand(plan["files"], verification=bool(controller))
-    if controller:
-        material["index"] = index
-    sources = material["sources"]
-    extra = unique_sources(sources + extra)[len(sources):]
-    if stopped is not None and stopped.is_set():
-        raise ValueError("cancelled batch")
-    report, _ = ask(JUDGE + scope, {**material, "extra": extra}, REPORT, REPORT_TOKENS)
-    ev.verify(report)
-    return report
+    return discuss(ev, JUDGE + scope, material, REPORT, budget, batch)
 
 
 def changed_ref(report):
     return next(r for r in report["evidence"] if r["path"] in report["inspected"])
 
 
-def inspect_joint(ev, reports):
+def inspect_joint(ev, reports, budget):
     groups, sources = [], []
     for report in reports:
         groups.append({k:report[k] for k in ("inspected", "summary", "basis", "verdict", "issues")})
@@ -619,11 +706,9 @@ def inspect_joint(ev, reports):
     controller = controller_context(ev.changed)
     if controller:
         material["controller_context"] = controller
-    plan, _ = ask(JOINT_PLAN, material, SELECT, PLAN_TOKENS)
-    extra = ev.expand(plan["files"], verification=bool(controller))
-    material["sources"] = unique_sources(sources + extra)
-    result, _ = ask(JOINT_JUDGE, material, JOINT, REPORT_TOKENS)
-    ev.verify(result, joint=True)
+        sources.extend(ev.expand([], verification=True))
+    material["sources"] = unique_sources(sources)
+    result = discuss(ev, JOINT_JUDGE, material, JOINT, budget, "joint")
     cited = {r["path"] for r in result["evidence"]}
     require(sum(bool(cited.intersection(g["inspected"])) for g in groups) >= 2,
             "incomplete cross-batch review")
@@ -646,58 +731,49 @@ def combine(names, reports, joint):
     for ref in [*joint["evidence"], *(changed_ref(r) for r in reports)]:
         if ref not in evidence:
             evidence.append(ref)
-    basis = f"分 {len(reports)} 批核对 {len(names)} 个文件，并复核跨批次调用关系。" + primary["basis"]
+    basis = primary["basis"]
     if primary != joint:
-        basis += " 联合复核结果为" + {"pass":"未发现新增问题。", "uncertain":"证据不足。",
-                                    "block":"发现关联问题。"}[joint["verdict"]]
+        basis += " " + joint["basis"]
     return dict(verdict=status, inspected=names, summary=primary["summary"], basis=basis,
                 issues=issues, evidence=evidence[:12])
 
 
 def review_change(base, head):
-    names = changed_paths(base, head)
-    chunks = partition(base, head, names)
-    views = [Evidence(base, head, chunk) for chunk in chunks]
-    raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6", base, head, cap=MAX_DIFF)
-    require(b"".join(ev.patch.encode() for ev in views) == raw, "incomplete patch coverage")
-    print(f"Inspecting {len(names)} paths in {len(views)} batch(es).", flush=True)
-    # Fail before fan-out when even the first call is unaffordable or unavailable.
-    reports = [inspect_batch(views[0], names)]
-    if len(views) > 1:
-        stopped = Event()
-        failed, guard = [], Lock()
-        reports.extend([None] * (len(views)-1))
+    # Start with the complete PR, including all interfaces and tests in the same conversation.
+    root = Evidence(base, head)
+    names = root.changed
+    budget = Budget()
+    views, reports = [], []
 
-        def run(ev):
-            try:
-                return inspect_batch(ev, names, stopped)
-            except Exception as error:
-                with guard:
-                    if not failed:
-                        failed.append(error)
-                    stopped.set()
-                raise
+    def inspect(ev, label):
+        try:
+            report = inspect_batch(ev, names, budget, label)
+        except ContextFull:
+            # Revisit only the oversized region. Preserve all completed evidence in Git order.
+            patches = list(ev.patches())
+            cut = split_at_boundary(patches)
+            require(budget.leaves < MAX_BATCHES, "review budget exhausted")
+            budget.leaves += 1
+            children = [Evidence(base, head, subset, parent=ev)
+                        for subset in (ev.changed[:cut], ev.changed[cut:])]
+            require("".join(child.patch for child in children) == ev.patch, "incomplete patch coverage")
+            for i, child in enumerate(children):
+                inspect(child, label + str(i))
+        else:
+            views.append(ev)
+            reports.append(report)
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            work = {pool.submit(run, ev): i for i,ev in enumerate(views[1:], 1)}
-            try:
-                for job in as_completed(work):
-                    reports[work[job]] = job.result()
-            except Exception:
-                if failed:
-                    raise failed[0]
-                raise
-            finally:
-                for job in work:
-                    job.cancel()
+    print(f"Inspecting one PR with {len(names)} changed files.", flush=True)
+    inspect(root, "1")
+    require(len(reports) == budget.leaves and "".join(ev.patch for ev in views) == root.patch,
+            "incomplete patch coverage")
     coverage = [{"files": ev.changed, "verdict": row["verdict"], "evidence": changed_ref(row),
                  "patch_sha256": hashlib.sha256(ev.patch.encode()).hexdigest()}
                 for ev, row in zip(views, reports, strict=True)]
     result, joint = reports[0], None
     if len(reports) > 1:
-        print("All batches covered. Checking cross-file interactions.", flush=True)
-        joint_view = Evidence(base, head, names, joint=True)
-        joint = inspect_joint(joint_view, reports)
+        joint_view = Evidence(base, head, names, parent=root, joint=True)
+        joint = inspect_joint(joint_view, reports, budget)
         result = combine(names, reports, joint)
         views.append(joint_view)
     files = sorted({path for ev in views for _, path in ev.ranges})
@@ -717,9 +793,9 @@ def assess():
     raw = json.dumps(output, ensure_ascii=False).encode()
     require(len(raw) < 120_000, "oversize verdict")
     Path("decision.json").write_bytes(raw)
-    print(f"{MODEL}: thinking enabled for selection and verdict, effort={EFFORT}.")
+    print(f"{MODEL}: thinking enabled for all review turns, effort={EFFORT}.")
     print(f"Verified evidence for {len(output['review']['inspected'])} changed files, "
-          f"{len(output['batches'])} batch(es), {len(output['files_read'])} files examined.")
+          f"{len(output['files_read'])} files examined.")
 
 
 if __name__ == "__main__":
@@ -729,8 +805,9 @@ if __name__ == "__main__":
         {"collect":collect, "assess":assess}[sys.argv[1]]()
     except Exception as problem:
         # No API payloads, variable values, arbitrary Git errors or model output in public logs.
-        message = str(problem) if type(problem) is ValueError and str(problem) in (
-            "unexpected model", "incomplete review response", "could not verify public Git objects or base moved",
+        message = str(problem) if isinstance(problem, ValueError) and str(problem) in (
+            "no new source evidence", "review budget exhausted", "model input exceeds context",
+            "single source exceeds model context", "unexpected model", "incomplete review response", "could not verify public Git objects or base moved",
             "no change evidence", "manual review needed", "no verifiable repository context",
             "incomplete review", "incomplete cross-batch review", "citation outside inspected source", "stale source",
             "input exceeds review limit", "change requires manual review", "non-regular or oversize change",
