@@ -12,7 +12,7 @@ done
 [[ -x verify ]]
 # The pre-migration published baseline can be checked during cutover. A new PR
 # must always deliver a platform-neutral tree, including the removal PR itself.
-if [[ $MODE == main && $(git rev-parse 'HEAD^{tree}') == 1b58300736916f04e6f587bf26dc4ea15ab7da50 ]]; then
+if [[ $MODE == main && $(git rev-parse 'HEAD^{tree}') == 89a33402ffded6d4d28b473558b6a6ff28bcd77f ]]; then
     echo "Verifying the exact pre-migration source tree"
     exit 0
 fi

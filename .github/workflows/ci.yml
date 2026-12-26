@@ -1,5 +1,5 @@
 name: Kernel verification
-run-name: 'Gitea #${{ inputs.pr }} · ${{ inputs.mode }} · ${{ inputs.head }} · ${{ inputs.base }} · ${{ inputs.nonce }}${{ inputs.proof }}'
+run-name: "${{ inputs.mode == 'main' && format('Kernel main · {0} · {1}', inputs.head, inputs.nonce) || format('Gitea #{0} · {1} · {2} · {3} · {4}{5}', inputs.pr, inputs.mode, inputs.head, inputs.base, inputs.nonce, inputs.proof) }}"
 on:
   workflow_dispatch:
     inputs:
@@ -135,8 +135,13 @@ jobs:
       - name: Run interop suite
         working-directory: kernel
         run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/kernel-interop"
+          test ! -e target
+          chmod a-w .
+          trap 'chmod u+w .' EXIT
           ./verify interop
           ./verify benchmark
+          test ! -e target
 
   formal:
     name: Verus, TLC and runtime mutations

@@ -291,6 +291,9 @@ permissions, cancellation, remote callbacks, registry, events, Hooks and dynamic
 trace actual calls and failure paths, deployment compatibility, resource release, concurrency and
 the relevant composition rules. For CI, compare actual jobs, flags, environments, workspace layout,
 versions, repository privileges and retained tests. For proofs check correspondence to production code.
+Finish reviewing all changed files even after identifying a blocker. Trace each finding through other
+entry points, configurations and failure paths that share the same mechanism. Report all supported
+findings in this review, grouping variants of the same root cause with a focused regression check.
 Do not claim to have executed anything. The test service runs separately. Only concrete regressions,
 broken invariants or missing safety checks are blockers. Do not demand unrelated work. If important
 evidence is missing use uncertain. Set inspected to every exact changed path. Give a short summary
