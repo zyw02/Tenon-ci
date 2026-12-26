@@ -170,4 +170,9 @@ jobs:
       - name: Run formal suite
         working-directory: kernel
         run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/kernel-formal"
+          test ! -e target
+          chmod a-w . native
+          trap 'chmod u+w . native' EXIT
           ./verify formal
+          test ! -e target

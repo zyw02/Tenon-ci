@@ -91,6 +91,22 @@ def excerpt(lines, start, end, budget):
     return "\n".join(result)
 
 
+def unique_sources(samples):
+    """Keep every numbered source line once per version and file across overlapping excerpts."""
+    seen, result = {}, []
+    for sample in samples:
+        if not sample:
+            continue
+        key = sample["version"], sample["path"]
+        known = seen.setdefault(key, set())
+        lines = sample["lines"].split("\n")
+        fresh = [line for line in lines if line not in known]
+        if fresh:
+            result.append({**sample, "lines": "\n".join(fresh)})
+            known.update(fresh)
+    return result
+
+
 class Evidence:
     """Only repository blobs at two trusted object IDs can be read, never host paths."""
 
@@ -163,7 +179,7 @@ class Evidence:
                     extra -= len(snippet["lines"])
                     sample.append(snippet)
         return {"changed_files": self.changed, "patch": self.patch,
-                "sources": [s for s in sample if s]}
+                "sources": unique_sources(sample)}
 
     def expand(self, selections):
         require(0 < len(selections) <= 14, "invalid inspection plan")
