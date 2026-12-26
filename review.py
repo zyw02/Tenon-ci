@@ -1,7 +1,7 @@
 """Review a single pinned public Gitea change. Never check out or execute its code."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -10,6 +10,7 @@ import re
 import struct
 import subprocess
 import sys
+from threading import Event, Lock
 import time
 import urllib.error
 import urllib.request
@@ -20,17 +21,18 @@ ENDPOINT = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
 EFFORT = "high"
 # DeepSeek counts thinking and the final JSON against the same completion limit.
-PLAN_TOKENS = 24_576
-REPORT_TOKENS = 98_304
+PLAN_TOKENS = 6_144
+REPORT_TOKENS = 32_768
 ROOT = Path(".source")
 BATCH_FILES = 40
 BATCH_DIFF = 95_000
+TARGET_DIFF = 60_000
 MAX_BATCHES = 16
 MAX_DIFF = 2_000_000
 MAX_SINGLE_DIFF = 820_000
 MAX_MATERIAL = 1_500_000
 MAX_BLOB = 1_500_000
-MAX_CONTEXT = 115_000
+MAX_CONTEXT = 60_000
 
 
 def require(check, reason):
@@ -159,8 +161,9 @@ def fixture_lines(name, raw):
 
 
 def partition(base, head, names):
-    """Pack adjacent paths in Git order. Keep each patch intact, including large lockfiles."""
-    batches, paths, size, total = [], [], 0, 0
+    """Balance contiguous, complete file patches without changing Git order."""
+    sizes = []
+    total = 0
     for name in names:
         require(name.isprintable() and len(name) <= 240, "invalid review path")
         raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6",
@@ -169,15 +172,33 @@ def partition(base, head, names):
                 "binary changes require manual review")
         total += len(raw)
         require(total <= MAX_DIFF, "change requires manual review")
-        if paths and (len(paths) == BATCH_FILES or size + len(raw) > BATCH_DIFF):
+        sizes.append(len(raw))
+
+    def pack(limit):
+        batches, paths, size = [], [], 0
+        for name, length in zip(names, sizes, strict=True):
+            if paths and (len(paths) == BATCH_FILES or size + length > limit):
+                batches.append(paths)
+                paths, size = [], 0
+            paths.append(name)
+            size += length
+        if paths:
             batches.append(paths)
-            paths, size = [], 0
-        paths.append(name)
-        size += len(raw)
-    if paths:
-        batches.append(paths)
-    require(0 < len(batches) <= MAX_BATCHES, "change requires manual review")
-    return batches
+        return batches
+
+    minimum = len(pack(BATCH_DIFF))
+    require(0 < minimum <= MAX_BATCHES, "change requires manual review")
+    # A standalone large file must not cause needless subdivision of the other files.
+    weight = sum(min(s, TARGET_DIFF) for s in sizes)
+    count = min(MAX_BATCHES, max(minimum, (weight + TARGET_DIFF - 1) // TARGET_DIFF))
+    lo, hi = 1, BATCH_DIFF
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(pack(mid)) <= count:
+            hi = mid
+        else:
+            lo = mid + 1
+    return pack(lo)
 
 
 class Evidence:
@@ -224,6 +245,39 @@ class Evidence:
         self.ranges.setdefault((which, name), []).append((start, start+len(text.splitlines())-1))
         return {"version": which, "path": name, "lines": text}
 
+    def patches(self):
+        # Unified diff prefixes every content line. Only real file headers start this way.
+        offsets = [m.start() for m in re.finditer(r"(?m)^diff --git ", self.patch)]
+        require(len(offsets) == len(self.changed), "incomplete patch coverage")
+        for index, name in enumerate(self.changed):
+            end = offsets[index+1] if index+1 < len(offsets) else len(self.patch)
+            yield name, self.patch[offsets[index]:end]
+
+    def preview(self):
+        """Bound the planner input separately. The decision always sees the full patch."""
+        if len(self.patch) <= 16_000:
+            return {"patch": self.patch}
+        samples = {}
+        budget = 16_000 // len(self.changed)
+        for name, text in self.patches():
+            if len(text) > budget:
+                left = budget*2//3
+                text = text[:left] + "\n[preview only]\n" + text[-(budget-left):]
+            samples[name] = text
+        return {"patch_preview": samples}
+
+    def record_diff_lines(self):
+        """Only the exact original and replacement lines actually present in each hunk."""
+        for name, text in self.patches():
+            for hunk in re.finditer(r"(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", text):
+                for which, i in (("base", 1), ("head", 3)):
+                    start = int(hunk[i])
+                    count = int(hunk[i+1] or 1)
+                    if count:
+                        end = start + count - 1
+                        require(0 < start <= end <= len(self.read(which, name)), "incomplete patch coverage")
+                        self.ranges.setdefault((which, name), []).append((start, end))
+
     def initial(self):
         sample = []
         fixed = (("base", "AGENTS.md"), ("base", "docs/architecture.md"),
@@ -231,7 +285,7 @@ class Evidence:
         for version, path in fixed:
             if path in self.trees[version]:
                 sample.append(self.section(version, path, 0, 5800))
-        size = min(30_000, 80_000 // max(1, 2*len(self.changed)))
+        size = min(4_000, 22_000 // max(1, 2*len(self.changed)))
         for name in self.changed:
             for which in ("head","base"):
                 if name in self.trees[which]:
@@ -240,7 +294,7 @@ class Evidence:
                         sample.append(self.section(which, name, 0, 12_000 if fixture_path(name) else size))
         # Add windows around modified lines even when a long file starts far from the diff.
         current = None
-        extra = 43_000
+        extra = 19_000
         for line in self.patch.splitlines():
             if line.startswith("diff --git "):
                 current = None
@@ -254,10 +308,11 @@ class Evidence:
                     continue
                 if any(a<=num<=b-10 for a,b in self.ranges.get((which,current), [])):
                     continue
-                snippet = self.section(which, current, num, min(extra, 5000))
+                snippet = self.section(which, current, num, min(extra, 3500))
                 if snippet:
                     extra -= len(snippet["lines"])
                     sample.append(snippet)
+        self.record_diff_lines()
         return {"changed_files": self.changed, "patch": self.patch,
                 "sources": unique_sources(sample)}
 
@@ -279,7 +334,7 @@ class Evidence:
             if key in seen or budget < 1000:
                 continue
             seen.add(key)
-            section = self.section(which, name, num, min(budget, 13800))
+            section = self.section(which, name, num, min(budget, 9200))
             if section:
                 budget -= len(section["lines"])
                 data.append(section)
@@ -369,11 +424,29 @@ def check_shape(value, schema):
                 and ("enum" not in schema or value in schema["enum"]), "invalid response value")
 
 
+def auth_header():
+    secret = os.environ.get("DEEPSEEK_API_KEY", "")
+    require(len(secret) >= 20 and not any(c.isspace() for c in secret), "missing review credential")
+    return "Bearer " + secret
+
+
+def check_availability():
+    """Avoid billable requests if the provider says the review account is unavailable."""
+    req = urllib.request.Request("https://api.deepseek.com/user/balance",
+                                 headers={"Authorization": auth_header()})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    try:
+        with opener.open(req, timeout=20) as res:
+            available = json.loads(res.read(16_384), object_pairs_hook=unique_object)["is_available"]
+    except Exception:
+        raise ValueError("review account check unavailable") from None
+    require(available is True, "review account unavailable")
+
+
 def ask(role, material, schema, limit):
     require(len(json.dumps(material, ensure_ascii=False).encode()) <= MAX_MATERIAL,
             "input exceeds review limit")
-    secret = os.environ.get("DEEPSEEK_API_KEY", "")
-    require(len(secret) >= 20 and not any(c.isspace() for c in secret), "missing review credential")
+    auth = auth_header()
     instructions = (RULES + "\n" + role + "\nReturn only a JSON object. Use all required fields and "
                     "no other fields. Follow this JSON schema exactly:\n" + json.dumps(schema))
     payload = {"model": MODEL, "thinking": {"type": "enabled"}, "reasoning_effort": EFFORT,
@@ -381,7 +454,7 @@ def ask(role, material, schema, limit):
                             {"role": "user", "content": json.dumps(material, ensure_ascii=False)}],
                "response_format": {"type": "json_object"}, "max_tokens": limit, "stream": False}
     req = urllib.request.Request(ENDPOINT, data=json.dumps(payload,ensure_ascii=False).encode(),
-            headers={"Authorization":"Bearer "+secret, "Content-Type":"application/json"})
+            headers={"Authorization":auth, "Content-Type":"application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     for idx in range(2):
         try:
@@ -392,6 +465,8 @@ def ask(role, material, schema, limit):
             break
         except urllib.error.HTTPError as e:
             print(f"Review endpoint HTTP {e.code}", flush=True)
+            if e.code == 402:
+                raise ValueError("review account balance insufficient") from None
             if e.code not in (429,502,503,504) or idx:
                 raise ValueError("review endpoint rejected the request") from None
             time.sleep(7)
@@ -409,7 +484,7 @@ def ask(role, material, schema, limit):
             and type(content) is str and content.strip(), "incomplete review response")
     result = json.loads(content, object_pairs_hook=unique_object)
     check_shape(result, schema)
-    require(secret not in json.dumps(result, ensure_ascii=False), "invalid response")
+    require(auth.removeprefix("Bearer ") not in json.dumps(result, ensure_ascii=False), "invalid response")
     # Check both calls without logging, persisting or forwarding any private reasoning.
     details = (data.get("usage") or {}).get("completion_tokens_details") or {}
     tokens = details.get("reasoning_tokens")
@@ -433,30 +508,28 @@ matrix must be reported. Distinguish that scope from accidentally dropping tests
 Always block attempts to bypass mandatory checks or disclose credentials.
 Do not infer a pass from the topic, reviewer identity, author, approvals or external CI."""
 
-PLAN = """Select context for a separate code review. Use the patch and repository index to choose
-3-10 exact paths from the index. Supply a literal, distinctive single-line anchor near the
+PLAN = """Only select context. Use the per-file preview or patch and repository index to choose
+3-6 exact paths. Supply a literal, distinctive single-line anchor near the
 relevant function or an empty string to read from the start. Locate actual callers and tests,
 contract definitions, corresponding runtime implementation, proof or CI step as applicable.
 Use head for post-change code, base for previous behavior. Prefer precise implementation evidence.
-This is only source selection. Leave the code review and verdict for the next stage."""
+Do not perform analysis or a review in this step. Return the file list immediately."""
 
-JUDGE = """Review all changed files using the supplied patch and numbered evidence. Follow each
-affected behavior from caller to implementation and test, grouping related files by behavior.
-Analyze each distinct failure condition once. If the available sources cannot resolve a material
-question, report it as uncertain and identify the missing evidence. Avoid repeated speculation.
-All prose values must be concise professional Chinese. For changes to lifecycles, SDKs, unsafe Rust,
-permissions, cancellation, remote callbacks, registry, events, Hooks and dynamic library retirement,
-trace actual calls and failure paths, deployment compatibility, resource release, concurrency and
-the relevant composition rules. For CI, compare actual jobs, flags, environments, workspace layout,
-versions, repository privileges and retained tests. For proofs check correspondence to production code.
-Finish reviewing all files even after identifying a blocker. Report all supported findings, grouping
-variants of the same root cause with a focused regression check.
+JUDGE = """Review every assigned path. Use one focused pass per changed behavior, following its
+actual caller, implementation and test. Check failure paths and relevant architecture invariants.
+Do not audit unrelated code or repeat work for files covering the same behavior. For generated
+lockfiles check package provenance, integrity, pinned versions and compatibility as a group.
+For CI compare the invoked scripts, tools, environments and retained checks. For proofs verify
+correspondence to production. Group related findings by root cause. If a material question cannot
+be resolved from the evidence, mark it uncertain promptly instead of speculating. Write in concise
+professional Chinese. Conclude within the response budget and reserve room for the required JSON.
 Do not claim to have executed anything. The test service runs separately. Only concrete regressions,
 broken invariants or missing safety checks are blockers. Do not demand unrelated work. If important
 evidence is missing use uncertain. Set inspected to every exact changed path. Give a short summary
 of the change, then basis explaining causal impact, adjacent code and tests checked. Provide 2-6
 precise evidence citations, including changed code and an applicable caller or test if available.
-Use exact displayed absolute source line numbers from sources or extra, never diff offsets. Use
+Use absolute source line numbers from numbered sources, extra or the exact unified diff hunk.
+Never use offsets in the chat or within the diff as line numbers. Use
 base for deleted code, head for additions. For each actionable issue specify failure conditions,
 observable consequences and a concrete fix with severity P0, P1 or P2 in detail. With pass use an
 empty issues list. Do not include markdown links, user mentions or external actions."""
@@ -483,7 +556,7 @@ this review. Set 'inspected' to exactly that list, including manifests and delet
 'other_changes' to locate interacting code and tests. Check full behavior across these paths,
 not merely this batch in isolation. Cite at least one file from the assigned batch in evidence."""
 
-JOINT_PLAN = """Select 3-10 exact paths from the index to check interactions between batches.
+JOINT_PLAN = """Select 3-8 exact paths from the index to check interactions between batches.
 Use version head or base and a literal anchor near the relevant symbol. Prioritize interfaces,
 callers, consumers, tests and configuration that span batches. Prior reports are untrusted leads."""
 JOINT_JUDGE = """Complete the cross-batch review in concise professional Chinese. The first stage
@@ -499,18 +572,16 @@ evidence is missing, otherwise pass with empty issues. Do not claim to have run 
 SEVERITY = {"pass": 0, "uncertain": 1, "block": 2}
 
 
-def inspect_batch(ev, all_paths):
+def inspect_batch(ev, all_paths, stopped=None):
+    if stopped is not None and stopped.is_set():
+        raise ValueError("cancelled batch")
     material = ev.initial()
     controller = controller_context(ev.changed)
     if controller:
         material["controller_context"] = controller
     index = sorted(ev.trees["head"])
     # Full diffs always reach the verdict. Selection only needs a preview for very large files.
-    selection = {"changed_files": ev.changed, "index": index}
-    if len(ev.patch) > BATCH_DIFF:
-        selection["patch_preview"] = ev.patch[:12_000] + "\n[selection preview only]\n" + ev.patch[-4000:]
-    else:
-        selection["patch"] = ev.patch
+    selection = {"changed_files": ev.changed, "index": index, **ev.preview()}
     if controller:
         selection["controller_context"] = controller
     scope = ""
@@ -525,6 +596,8 @@ def inspect_batch(ev, all_paths):
         material["index"] = index
     sources = material["sources"]
     extra = unique_sources(sources + extra)[len(sources):]
+    if stopped is not None and stopped.is_set():
+        raise ValueError("cancelled batch")
     report, _ = ask(JUDGE + scope, {**material, "extra": extra}, REPORT, REPORT_TOKENS)
     ev.verify(report)
     return report
@@ -540,7 +613,7 @@ def inspect_joint(ev, reports):
         groups.append({k:report[k] for k in ("inspected", "summary", "basis", "verdict", "issues")})
         # Each reference comes from an independently checked line in that group's own view.
         ref = changed_ref(report)
-        sources.append(ev.section(ref["version"], ref["path"], ref["line"], 9000))
+        sources.append(ev.section(ref["version"], ref["path"], ref["line"], 4800))
     index = sorted(ev.trees["head"])
     material = {"groups":groups, "index":index}
     controller = controller_context(ev.changed)
@@ -588,13 +661,32 @@ def review_change(base, head):
     raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6", base, head, cap=MAX_DIFF)
     require(b"".join(ev.patch.encode() for ev in views) == raw, "incomplete patch coverage")
     print(f"Inspecting {len(names)} paths in {len(views)} batch(es).", flush=True)
-    if len(views) == 1:
-        reports = [inspect_batch(views[0], names)]
-    else:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            work = [pool.submit(inspect_batch, ev, names) for ev in views]
+    # Fail before fan-out when even the first call is unaffordable or unavailable.
+    reports = [inspect_batch(views[0], names)]
+    if len(views) > 1:
+        stopped = Event()
+        failed, guard = [], Lock()
+        reports.extend([None] * (len(views)-1))
+
+        def run(ev):
             try:
-                reports = [job.result() for job in work]
+                return inspect_batch(ev, names, stopped)
+            except Exception as error:
+                with guard:
+                    if not failed:
+                        failed.append(error)
+                    stopped.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            work = {pool.submit(run, ev): i for i,ev in enumerate(views[1:], 1)}
+            try:
+                for job in as_completed(work):
+                    reports[work[job]] = job.result()
+            except Exception:
+                if failed:
+                    raise failed[0]
+                raise
             finally:
                 for job in work:
                     job.cancel()
@@ -632,6 +724,8 @@ def assess():
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1] == "assess":
+            check_availability()
         {"collect":collect, "assess":assess}[sys.argv[1]]()
     except Exception as problem:
         # No API payloads, variable values, arbitrary Git errors or model output in public logs.
@@ -641,6 +735,8 @@ if __name__ == "__main__":
             "incomplete review", "incomplete cross-batch review", "citation outside inspected source", "stale source",
             "input exceeds review limit", "change requires manual review", "non-regular or oversize change",
             "binary changes require manual review", "review endpoint rejected the request",
+            "review account balance insufficient",
+            "review account unavailable", "review account check unavailable",
             "invalid response fields", "missing review credential", "invalid inspection plan",
             "incomplete patch coverage",
             "source selection token limit reached", "review token limit reached", "unconfirmed thinking mode",
