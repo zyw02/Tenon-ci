@@ -181,7 +181,7 @@ class Evidence:
         return {"changed_files": self.changed, "patch": self.patch,
                 "sources": unique_sources(sample)}
 
-    def expand(self, selections):
+    def expand(self, selections, *, verification=False):
         require(0 < len(selections) <= 14, "invalid inspection plan")
         data, seen = [], set()
         budget = MAX_CONTEXT
@@ -204,7 +204,22 @@ class Evidence:
                 budget -= len(section["lines"])
                 data.append(section)
         require(data, "no verifiable repository context")
-        return data
+        if verification:
+            # A small anchor window can miss downstream suites. Include both
+            # complete shell entry points from the pinned head, never disk.
+            remaining = 48_000
+            for name in ("verify", "verification/suites.sh"):
+                if name not in self.trees["head"]:
+                    continue
+                lines = self.read("head", name)
+                text = excerpt(lines, 1, len(lines), remaining)
+                require(text and len(text.splitlines()) == len(lines)
+                        and all(len(line) <= 1200 for line in text.splitlines()),
+                        "manual review needed")
+                remaining -= len(text) + 1
+                self.ranges.setdefault(("head", name), []).append((1, len(lines)))
+                data.append({"version": "head", "path": name, "lines": text})
+        return unique_sources(data)
 
     def verify(self, report):
         require(report["verdict"] in ("pass", "block", "uncertain"), "invalid verdict")
@@ -348,10 +363,12 @@ def assess():
     require(len(json.dumps(material,ensure_ascii=False)) <= MAX_TEXT, "manual review needed")
     index = sorted(ev.trees["head"])
     plan, _ = ask(PLAN, {**material, "index":index}, SELECT, 6000)
-    extra = ev.expand(plan["files"])
+    extra = ev.expand(plan["files"], verification=bool(controller))
     if controller:
         # Inventory claims must be checked against real Git object paths in the final review too.
         material["index"] = index
+    sources = material["sources"]
+    extra = unique_sources(sources + extra)[len(sources):]
     report, model = ask(JUDGE, {**material, "extra": extra}, REPORT, 12000)
     ev.verify(report)
     output = {"schema":1, "pr":pr, "head":head, "base":base, "nonce":nonce,

@@ -105,7 +105,7 @@ jobs:
           ./verify source
           ./verify check
           if [[ $MODE == main ]]; then
-              python3 -B verification/check_git_consumer.py https://github.com/zyw02/Tenon.git "$HEAD_SHA"
+              CARGO_NET_GIT_FETCH_WITH_CLI=true python3 -B verification/check_git_consumer.py https://git.xiling.dev/Tenon/kernel.git "$HEAD_SHA"
           fi
 
   interop:
