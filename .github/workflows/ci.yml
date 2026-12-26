@@ -62,10 +62,9 @@ jobs:
           persist-credentials: false
       - name: Read Git objects without executing a PR checkout
         run: python3 -I review.py collect
-      - name: Inspect code, call sites and tests with GPT-6.2 Sol
+      - name: Inspect code, call sites and tests with DeepSeek Flash
         env:
-          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
-          REVIEW_API_URL: ${{ secrets.REVIEW_API_URL }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           CORRELATION: ${{ inputs.nonce }}
         run: python3 -I review.py assess
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

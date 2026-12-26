@@ -9,12 +9,15 @@ import subprocess
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 SOURCE = "https://git.xiling.dev/Tenon/kernel.git"
-MODEL = "gpt-6.2-sol"
+ENDPOINT = "https://api.deepseek.com/chat/completions"
+MODEL = "deepseek-flash"
 EFFORT = "high"
+# DeepSeek counts thinking and the final JSON against the same completion limit.
+PLAN_TOKENS = 16_384
+REPORT_TOKENS = 49_152
 ROOT = Path(".source")
 MAX_FILES = 40
 MAX_DIFF = 95_000
@@ -262,38 +265,76 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("unexpected redirect")
 
 
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate response field")
+    return result
+
+
+def check_shape(value, schema):
+    """JSON mode guarantees no field contract. Validate the exact schema sent to the reviewer."""
+    kind = schema["type"]
+    if kind == "object":
+        props = schema["properties"]
+        require(type(value) is dict and value.keys() == props.keys(), "invalid response fields")
+        for name, child in props.items():
+            check_shape(value[name], child)
+    elif kind == "array":
+        require(type(value) is list, "invalid array")
+        for child in value:
+            check_shape(child, schema["items"])
+    elif kind == "integer":
+        require(type(value) is int and value > 0, "invalid citation line")
+    else:
+        require(kind == "string" and type(value) is str
+                and ("enum" not in schema or value in schema["enum"]), "invalid response value")
+
+
 def ask(role, material, schema, limit):
-    # The model never receives this credential and has no execution, write or network tools.
-    url = os.environ["REVIEW_API_URL"].rstrip("/") + "/responses"
-    target = urllib.parse.urlsplit(url)
-    require(target.scheme == "https" and target.hostname and not target.username
-            and not target.query and not target.fragment, "bad review endpoint")
-    secret = os.environ["REVIEW_API_KEY"]
-    require(len(secret) >= 20, "missing review credential")
-    payload = {"model":MODEL, "reasoning":{"effort":EFFORT}, "store":False,
-               "instructions":RULES + "\n" + role, "input":json.dumps(material,ensure_ascii=False),
-               "max_output_tokens":limit,
-               "text":{"format":{"type":"json_schema","name":"repository_review",
-                                 "schema":schema,"strict":True}}}
-    req = urllib.request.Request(url, data=json.dumps(payload,ensure_ascii=False).encode(),
+    secret = os.environ.get("DEEPSEEK_API_KEY", "")
+    require(len(secret) >= 20 and not any(c.isspace() for c in secret), "missing review credential")
+    instructions = (RULES + "\n" + role + "\nReturn only a JSON object. Use all required fields and "
+                    "no other fields. Follow this JSON schema exactly:\n" + json.dumps(schema))
+    payload = {"model": MODEL, "thinking": {"type": "enabled"}, "reasoning_effort": EFFORT,
+               "messages": [{"role": "system", "content": instructions},
+                            {"role": "user", "content": json.dumps(material, ensure_ascii=False)}],
+               "response_format": {"type": "json_object"}, "max_tokens": limit, "stream": False}
+    req = urllib.request.Request(ENDPOINT, data=json.dumps(payload,ensure_ascii=False).encode(),
             headers={"Authorization":"Bearer "+secret, "Content-Type":"application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     for idx in range(2):
         try:
-            with urllib.request.build_opener(NoRedirect).open(req, timeout=320) as res:
-                data = json.loads(res.read(4_000_000))
+            with opener.open(req, timeout=320) as res:
+                raw = res.read(4_000_001)
+                require(0 < len(raw) <= 4_000_000, "invalid response size")
+                data = json.loads(raw, object_pairs_hook=unique_object)
             break
         except urllib.error.HTTPError as e:
             print(f"Review endpoint HTTP {e.code}", flush=True)
             if e.code not in (429,502,503,504) or idx:
                 raise ValueError("review endpoint rejected the request") from None
             time.sleep(7)
-    require(data.get("status") == "completed", "incomplete review response")
-    actual = data.get("model","")
-    require(actual == MODEL or actual.startswith(MODEL+"-"), "unexpected model")
-    msg = "".join(c.get("text","") for item in data["output"] if item["type"] == "message"
-                  for c in item["content"] if c.get("type") == "output_text")
-    require(secret not in msg, "invalid response")
-    return json.loads(msg), actual
+    require(data.get("model") == MODEL, "unexpected model")
+    choices = data.get("choices")
+    require(not data.get("error") and type(choices) is list and len(choices) == 1,
+            "incomplete review response")
+    require(choices[0].get("finish_reason") != "length", "review token limit reached")
+    require(choices[0].get("finish_reason") == "stop", "incomplete review response")
+    message = choices[0]["message"]
+    content = message.get("content")
+    require(message.get("role") == "assistant" and not message.get("tool_calls")
+            and not message.get("function_call") and not message.get("refusal")
+            and type(content) is str and content.strip(), "incomplete review response")
+    result = json.loads(content, object_pairs_hook=unique_object)
+    check_shape(result, schema)
+    require(secret not in json.dumps(result, ensure_ascii=False), "invalid response")
+    # Check both calls without logging, persisting or forwarding any private reasoning.
+    details = (data.get("usage") or {}).get("completion_tokens_details") or {}
+    tokens = details.get("reasoning_tokens")
+    require((type(tokens) is int and tokens > 0)
+            or (isinstance(message.get("reasoning_content"), str)
+                and bool(message["reasoning_content"].strip())), "unconfirmed thinking mode")
+    return result, data["model"]
 
 
 RULES = """You are the independent maintainer reviewing an actual Rust plugin kernel.
@@ -314,7 +355,8 @@ PLAN = """First inspect the supplied patch, repository index and source excerpts
 paths from the index to read in depth. Supply a literal, distinctive single-line anchor near the
 relevant function or an empty string to read from the start. Locate actual callers and tests,
 contract definitions, corresponding runtime implementation, proof or CI step as applicable.
-Use head for post-change code, base for previous behavior. Prefer precise implementation evidence."""
+Use head for post-change code, base for previous behavior. Prefer precise implementation evidence.
+This is only source selection. Leave the code review and verdict for the next stage."""
 
 JUDGE = """Review the full patch using original and changed source plus selected context. All prose
 values must be concise professional Chinese. For changes to lifecycles, SDKs, unsafe Rust,
@@ -362,22 +404,23 @@ def assess():
         material["controller_context"] = controller
     require(len(json.dumps(material,ensure_ascii=False)) <= MAX_TEXT, "manual review needed")
     index = sorted(ev.trees["head"])
-    plan, _ = ask(PLAN, {**material, "index":index}, SELECT, 6000)
+    plan, _ = ask(PLAN, {**material, "index":index}, SELECT, PLAN_TOKENS)
     extra = ev.expand(plan["files"], verification=bool(controller))
     if controller:
         # Inventory claims must be checked against real Git object paths in the final review too.
         material["index"] = index
     sources = material["sources"]
     extra = unique_sources(sources + extra)[len(sources):]
-    report, model = ask(JUDGE, {**material, "extra": extra}, REPORT, 12000)
+    report, model = ask(JUDGE, {**material, "extra": extra}, REPORT, REPORT_TOKENS)
     ev.verify(report)
     output = {"schema":1, "pr":pr, "head":head, "base":base, "nonce":nonce,
               "run":int(os.environ["GITHUB_RUN_ID"]), "attempt":int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "policy":os.environ["GITHUB_SHA"], "model":model,"effort":EFFORT,
+              "policy":os.environ["GITHUB_SHA"], "model":model,"effort":EFFORT,"thinking":"enabled",
               "files_read":sorted({path for _,path in ev.ranges}), "review":report}
     raw = json.dumps(output, ensure_ascii=False).encode()
     require(len(raw) < 80_000, "oversize verdict")
     Path("decision.json").write_bytes(raw)
+    print(f"{model}: thinking enabled for selection and verdict, effort={EFFORT}.")
     print(f"Verified evidence for {len(ev.changed)} changed files across {len(ev.ranges)} source views.")
 
 
@@ -392,7 +435,8 @@ if __name__ == "__main__":
             "incomplete review", "citation outside inspected source", "stale source",
             "input exceeds review limit", "change requires manual review", "non-regular or oversize change",
             "binary changes require manual review", "review endpoint rejected the request",
-            "bad review endpoint", "missing review credential", "invalid inspection plan",
+            "invalid response fields", "missing review credential", "invalid inspection plan",
+            "review token limit reached", "unconfirmed thinking mode",
         ) else type(problem).__name__
         print(f"Review stopped ({message}). No approval issued.", flush=True)
         sys.exit(1)
