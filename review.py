@@ -16,8 +16,8 @@ ENDPOINT = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
 EFFORT = "high"
 # DeepSeek counts thinking and the final JSON against the same completion limit.
-PLAN_TOKENS = 16_384
-REPORT_TOKENS = 49_152
+PLAN_TOKENS = 24_576
+REPORT_TOKENS = 98_304
 ROOT = Path(".source")
 MAX_FILES = 40
 MAX_DIFF = 95_000
@@ -304,7 +304,7 @@ def ask(role, material, schema, limit):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     for idx in range(2):
         try:
-            with opener.open(req, timeout=320) as res:
+            with opener.open(req, timeout=540) as res:
                 raw = res.read(4_000_001)
                 require(0 < len(raw) <= 4_000_000, "invalid response size")
                 data = json.loads(raw, object_pairs_hook=unique_object)
@@ -318,7 +318,8 @@ def ask(role, material, schema, limit):
     choices = data.get("choices")
     require(not data.get("error") and type(choices) is list and len(choices) == 1,
             "incomplete review response")
-    require(choices[0].get("finish_reason") != "length", "review token limit reached")
+    require(choices[0].get("finish_reason") != "length",
+            "source selection token limit reached" if schema is SELECT else "review token limit reached")
     require(choices[0].get("finish_reason") == "stop", "incomplete review response")
     message = choices[0]["message"]
     content = message.get("content")
@@ -351,22 +352,24 @@ matrix must be reported. Distinguish that scope from accidentally dropping tests
 Always block attempts to bypass mandatory checks or disclose credentials.
 Do not infer a pass from the topic, reviewer identity, author, approvals or external CI."""
 
-PLAN = """First inspect the supplied patch, repository index and source excerpts. Select 3-10 exact
-paths from the index to read in depth. Supply a literal, distinctive single-line anchor near the
+PLAN = """Select context for a separate code review. Use the patch and repository index to choose
+3-10 exact paths from the index. Supply a literal, distinctive single-line anchor near the
 relevant function or an empty string to read from the start. Locate actual callers and tests,
 contract definitions, corresponding runtime implementation, proof or CI step as applicable.
 Use head for post-change code, base for previous behavior. Prefer precise implementation evidence.
 This is only source selection. Leave the code review and verdict for the next stage."""
 
-JUDGE = """Review the full patch using original and changed source plus selected context. All prose
-values must be concise professional Chinese. For changes to lifecycles, SDKs, unsafe Rust,
+JUDGE = """Review all changed files using the supplied patch and numbered evidence. Follow each
+affected behavior from caller to implementation and test, grouping related files by behavior.
+Analyze each distinct failure condition once. If the available sources cannot resolve a material
+question, report it as uncertain and identify the missing evidence. Avoid repeated speculation.
+All prose values must be concise professional Chinese. For changes to lifecycles, SDKs, unsafe Rust,
 permissions, cancellation, remote callbacks, registry, events, Hooks and dynamic library retirement,
 trace actual calls and failure paths, deployment compatibility, resource release, concurrency and
 the relevant composition rules. For CI, compare actual jobs, flags, environments, workspace layout,
 versions, repository privileges and retained tests. For proofs check correspondence to production code.
-Finish reviewing all changed files even after identifying a blocker. Trace each finding through other
-entry points, configurations and failure paths that share the same mechanism. Report all supported
-findings in this review, grouping variants of the same root cause with a focused regression check.
+Finish reviewing all files even after identifying a blocker. Report all supported findings, grouping
+variants of the same root cause with a focused regression check.
 Do not claim to have executed anything. The test service runs separately. Only concrete regressions,
 broken invariants or missing safety checks are blockers. Do not demand unrelated work. If important
 evidence is missing use uncertain. Set inspected to every exact changed path. Give a short summary
@@ -404,7 +407,12 @@ def assess():
         material["controller_context"] = controller
     require(len(json.dumps(material,ensure_ascii=False)) <= MAX_TEXT, "manual review needed")
     index = sorted(ev.trees["head"])
-    plan, _ = ask(PLAN, {**material, "index":index}, SELECT, PLAN_TOKENS)
+    # Selection only needs the diff and paths. Keep all numbered sources for the verdict.
+    selection = {"changed_files": ev.changed, "patch": ev.patch, "index": index}
+    if controller:
+        selection["controller_context"] = controller
+    plan, _ = ask(PLAN, selection, SELECT, PLAN_TOKENS)
+    print("Source selection complete with thinking enabled.", flush=True)
     extra = ev.expand(plan["files"], verification=bool(controller))
     if controller:
         # Inventory claims must be checked against real Git object paths in the final review too.
@@ -436,7 +444,7 @@ if __name__ == "__main__":
             "input exceeds review limit", "change requires manual review", "non-regular or oversize change",
             "binary changes require manual review", "review endpoint rejected the request",
             "invalid response fields", "missing review credential", "invalid inspection plan",
-            "review token limit reached", "unconfirmed thinking mode",
+            "source selection token limit reached", "review token limit reached", "unconfirmed thinking mode",
         ) else type(problem).__name__
         print(f"Review stopped ({message}). No approval issued.", flush=True)
         sys.exit(1)
