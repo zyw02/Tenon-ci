@@ -52,7 +52,7 @@ jobs:
     if: inputs.mode == 'review' && !inputs.plan && !inputs.proof && github.repository_id == '1512310520' && github.ref == 'refs/heads/main' && github.actor == 'zyw02'
     runs-on: ubuntu-24.04
     environment: gitea-review
-    timeout-minutes: 18
+    timeout-minutes: 70
     permissions:
       contents: read
     steps:

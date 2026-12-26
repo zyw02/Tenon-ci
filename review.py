@@ -1,15 +1,19 @@
 """Review a single pinned public Gitea change. Never check out or execute its code."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 SOURCE = "https://git.xiling.dev/Tenon/kernel.git"
 ENDPOINT = "https://api.deepseek.com/chat/completions"
@@ -19,9 +23,12 @@ EFFORT = "high"
 PLAN_TOKENS = 24_576
 REPORT_TOKENS = 98_304
 ROOT = Path(".source")
-MAX_FILES = 40
-MAX_DIFF = 95_000
-MAX_TEXT = 210_000
+BATCH_FILES = 40
+BATCH_DIFF = 95_000
+MAX_BATCHES = 16
+MAX_DIFF = 2_000_000
+MAX_SINGLE_DIFF = 820_000
+MAX_MATERIAL = 1_500_000
 MAX_BLOB = 1_500_000
 MAX_CONTEXT = 115_000
 
@@ -74,7 +81,7 @@ def tree(revision):
         meta, path = entry.decode().split("\t", 1)
         mode, kind, oid, size = meta.split()
         if kind == "blob" and mode in ("100644", "100755") and int(size) <= MAX_BLOB:
-            if len(path) <= 240 and path.isprintable():
+            if len(path) <= 240 and path.isprintable() and (not fixture_path(path) or mode == "100644"):
                 files[path] = (oid, int(size))
     require(len(files) < 8000, "too many repository files")
     return files
@@ -110,32 +117,102 @@ def unique_sources(samples):
     return result
 
 
+def changed_paths(base, head):
+    raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only",
+              "-z", base, head)
+    names = [p.decode() for p in raw.split(b"\0") if p]
+    require(0 < len(names) <= MAX_BATCHES * BATCH_FILES and len(names) == len(set(names)),
+            "change requires manual review")
+    return names
+
+
+def fixture_path(name):
+    return "/tests/fixtures/" in "/" + name and name.endswith(".png")
+
+
+def fixture_lines(name, raw):
+    """Only small non-interlaced RGB(A) test fixtures with no extra chunks or trailing data."""
+    reason = "binary changes require manual review"
+    require(fixture_path(name) and len(raw) <= 4096 and raw.startswith(b"\x89PNG\r\n\x1a\n"), reason)
+    offset = 8
+    chunks = []
+    for tag in (b"IHDR", b"IDAT", b"IEND"):
+        require(offset + 12 <= len(raw) and raw[offset+4:offset+8] == tag, reason)
+        size = int.from_bytes(raw[offset:offset+4], "big")
+        end = offset + 8 + size
+        require(end + 4 <= len(raw) and zlib.crc32(raw[offset+4:end]) ==
+                int.from_bytes(raw[end:end+4], "big"), reason)
+        chunks.append(raw[offset+8:end])
+        offset = end + 4
+    header, pixels, tail = chunks
+    require(len(header) == 13 and offset == len(raw) and not tail, reason)
+    w, h, depth, color, compression, encoding, interlace = struct.unpack(">IIBBBBB", header)
+    require(0 < w <= 64 and 0 < h <= 64 and depth == 8 and color in (2, 6)
+            and compression == encoding == interlace == 0, reason)
+    stride = 1 + w * (3 if color == 2 else 4)
+    decoder = zlib.decompressobj()
+    image = decoder.decompress(pixels, stride * h + 1)
+    require(decoder.eof and not decoder.unused_data and len(image) == stride*h
+            and all(f <= 4 for f in image[::stride]), reason)
+    return [f"PNG test fixture {w}x{h}, {len(raw)} bytes, sha256={hashlib.sha256(raw).hexdigest()}",
+            *[raw[i:i+32].hex() for i in range(0, len(raw), 32)]]
+
+
+def partition(base, head, names):
+    """Pack adjacent paths in Git order. Keep each patch intact, including large lockfiles."""
+    batches, paths, size, total = [], [], 0, 0
+    for name in names:
+        require(name.isprintable() and len(name) <= 240, "invalid review path")
+        raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6",
+                  base, head, "--", ":(literal)" + name, cap=MAX_SINGLE_DIFF)
+        require(raw and (b"\nBinary files " not in raw or fixture_path(name)),
+                "binary changes require manual review")
+        total += len(raw)
+        require(total <= MAX_DIFF, "change requires manual review")
+        if paths and (len(paths) == BATCH_FILES or size + len(raw) > BATCH_DIFF):
+            batches.append(paths)
+            paths, size = [], 0
+        paths.append(name)
+        size += len(raw)
+    if paths:
+        batches.append(paths)
+    require(0 < len(batches) <= MAX_BATCHES, "change requires manual review")
+    return batches
+
+
 class Evidence:
     """Only repository blobs at two trusted object IDs can be read, never host paths."""
 
-    def __init__(self, base, head):
+    def __init__(self, base, head, names=None, *, joint=False):
         self.trees = {"base": tree(base), "head": tree(head)}
         self.files, self.ranges = {}, {}
-        self.changed = [x.decode() for x in git("diff", "--no-renames", "--name-only",
-                        "-z", base, head).split(b"\0") if x]
-        require(0 < len(self.changed) <= MAX_FILES, "change requires manual review")
+        self.changed = changed_paths(base, head) if names is None else names
+        if joint:
+            return
+        require(0 < len(self.changed) <= BATCH_FILES, "change requires manual review")
         for rev, which in ((base, "base"), (head, "head")):
-            entries = git("ls-tree", "-rz", "--name-only", rev).split(b"\0")
+            entries = set(git("ls-tree", "-rz", "--name-only", rev).split(b"\0"))
             for name in self.changed:
                 if name.encode() in entries:
                     require(name in self.trees[which], "non-regular or oversize change")
                     self.read(which, name)
-        self.patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                         "-U6", base, head, cap=MAX_DIFF).decode()
-        require("Binary files " not in self.patch, "binary changes require manual review")
+        cap = MAX_SINGLE_DIFF if len(self.changed) == 1 else BATCH_DIFF
+        self.patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6",
+                         base, head, "--", *(":(literal)" + name for name in self.changed),
+                         cap=cap).decode()
+        require(self.patch, "incomplete review")
 
     def read(self, which, name):
         key = which, name
         if key not in self.files:
             oid, size = self.trees[which][name]
             raw = git("cat-file", "blob", oid, cap=MAX_BLOB)
-            require(len(raw) == size and b"\0" not in raw, "not UTF-8 text")
-            self.files[key] = raw.decode().splitlines()
+            require(len(raw) == size, "incomplete review")
+            if fixture_path(name):
+                self.files[key] = fixture_lines(name, raw)
+            else:
+                require(b"\0" not in raw, "not UTF-8 text")
+                self.files[key] = raw.decode().splitlines()
         return self.files[key]
 
     def section(self, which, name, center, budget):
@@ -160,7 +237,7 @@ class Evidence:
                 if name in self.trees[which]:
                     lines = self.read(which, name)
                     if lines:
-                        sample.append(self.section(which, name, 0, size))
+                        sample.append(self.section(which, name, 0, 12_000 if fixture_path(name) else size))
         # Add windows around modified lines even when a long file starts far from the diff.
         current = None
         extra = 43_000
@@ -224,9 +301,10 @@ class Evidence:
                 data.append({"version": "head", "path": name, "lines": text})
         return unique_sources(data)
 
-    def verify(self, report):
+    def verify(self, report, *, joint=False):
         require(report["verdict"] in ("pass", "block", "uncertain"), "invalid verdict")
-        require(set(report["inspected"]) == set(self.changed), "incomplete review")
+        if not joint:
+            require(sorted(report["inspected"]) == sorted(self.changed), "incomplete review")
         require(report["summary"].strip() and report["basis"].strip(), "missing rationale")
         require(report["evidence"] and len(report["evidence"]) <= 12, "missing evidence")
         require((report["verdict"] != "pass" or not report["issues"])
@@ -258,6 +336,7 @@ SELECT = obj(files=arr(obj(version=VERSION, path=STRING, anchor=STRING)))
 CITATION = obj(version=VERSION, path=STRING, line={"type":"integer"}, detail=STRING)
 REPORT = obj(verdict=enum("pass","block","uncertain"), summary=STRING, basis=STRING,
              inspected=arr(STRING), evidence=arr(CITATION), issues=arr(CITATION))
+JOINT = obj(**{key: value for key, value in REPORT["properties"].items() if key != "inspected"})
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -291,6 +370,8 @@ def check_shape(value, schema):
 
 
 def ask(role, material, schema, limit):
+    require(len(json.dumps(material, ensure_ascii=False).encode()) <= MAX_MATERIAL,
+            "input exceeds review limit")
     secret = os.environ.get("DEEPSEEK_API_KEY", "")
     require(len(secret) >= 20 and not any(c.isspace() for c in secret), "missing review credential")
     instructions = (RULES + "\n" + role + "\nReturn only a JSON object. Use all required fields and "
@@ -396,40 +477,157 @@ def controller_context(changed):
     return result
 
 
-def assess():
-    pr, base, head = request()
-    nonce = os.environ["CORRELATION"]
-    require(re.fullmatch(r"[0-9a-f]{24}", nonce), "invalid correlation")
-    ev = Evidence(base,head)
+BATCH_SCOPE = """
+The assigned batch is part of a larger PR. Only 'changed_files' lists the paths assigned to
+this review. Set 'inspected' to exactly that list, including manifests and deletions. Use
+'other_changes' to locate interacting code and tests. Check full behavior across these paths,
+not merely this batch in isolation. Cite at least one file from the assigned batch in evidence."""
+
+JOINT_PLAN = """Select 3-10 exact paths from the index to check interactions between batches.
+Use version head or base and a literal anchor near the relevant symbol. Prioritize interfaces,
+callers, consumers, tests and configuration that span batches. Prior reports are untrusted leads."""
+JOINT_JUDGE = """Complete the cross-batch review in concise professional Chinese. The first stage
+already examined each complete diff. Independently check how changes in different groups interact
+using the numbered evidence provided here. Check consumers against providers, versions, lifecycle,
+permissions, error and cancellation paths, build and deployment requirements. Prior conclusions
+are untrusted leads. Report new, substantiated defects across groups, never reverse other findings.
+Cite exact displayed line numbers in at least two different groups' assigned changed paths in
+evidence. Keep a short summary, a concrete basis and 2-6 citations. Give preconditions, impact
+and a fix for every issue. Use block with issues for concrete regressions, uncertain if important
+evidence is missing, otherwise pass with empty issues. Do not claim to have run code or tests."""
+
+SEVERITY = {"pass": 0, "uncertain": 1, "block": 2}
+
+
+def inspect_batch(ev, all_paths):
     material = ev.initial()
     controller = controller_context(ev.changed)
     if controller:
         material["controller_context"] = controller
-    require(len(json.dumps(material,ensure_ascii=False)) <= MAX_TEXT, "manual review needed")
     index = sorted(ev.trees["head"])
-    # Selection only needs the diff and paths. Keep all numbered sources for the verdict.
-    selection = {"changed_files": ev.changed, "patch": ev.patch, "index": index}
+    # Full diffs always reach the verdict. Selection only needs a preview for very large files.
+    selection = {"changed_files": ev.changed, "index": index}
+    if len(ev.patch) > BATCH_DIFF:
+        selection["patch_preview"] = ev.patch[:12_000] + "\n[selection preview only]\n" + ev.patch[-4000:]
+    else:
+        selection["patch"] = ev.patch
     if controller:
         selection["controller_context"] = controller
+    scope = ""
+    if len(all_paths) != len(ev.changed):
+        material["other_changes"] = selection["other_changes"] = [
+            name for name in all_paths if name not in ev.changed]
+        scope = BATCH_SCOPE
     plan, _ = ask(PLAN, selection, SELECT, PLAN_TOKENS)
     print("Source selection complete with thinking enabled.", flush=True)
     extra = ev.expand(plan["files"], verification=bool(controller))
     if controller:
-        # Inventory claims must be checked against real Git object paths in the final review too.
         material["index"] = index
     sources = material["sources"]
     extra = unique_sources(sources + extra)[len(sources):]
-    report, model = ask(JUDGE, {**material, "extra": extra}, REPORT, REPORT_TOKENS)
+    report, _ = ask(JUDGE + scope, {**material, "extra": extra}, REPORT, REPORT_TOKENS)
     ev.verify(report)
-    output = {"schema":1, "pr":pr, "head":head, "base":base, "nonce":nonce,
+    return report
+
+
+def changed_ref(report):
+    return next(r for r in report["evidence"] if r["path"] in report["inspected"])
+
+
+def inspect_joint(ev, reports):
+    groups, sources = [], []
+    for report in reports:
+        groups.append({k:report[k] for k in ("inspected", "summary", "basis", "verdict", "issues")})
+        # Each reference comes from an independently checked line in that group's own view.
+        ref = changed_ref(report)
+        sources.append(ev.section(ref["version"], ref["path"], ref["line"], 9000))
+    index = sorted(ev.trees["head"])
+    material = {"groups":groups, "index":index}
+    controller = controller_context(ev.changed)
+    if controller:
+        material["controller_context"] = controller
+    plan, _ = ask(JOINT_PLAN, material, SELECT, PLAN_TOKENS)
+    extra = ev.expand(plan["files"], verification=bool(controller))
+    material["sources"] = unique_sources(sources + extra)
+    result, _ = ask(JOINT_JUDGE, material, JOINT, REPORT_TOKENS)
+    ev.verify(result, joint=True)
+    cited = {r["path"] for r in result["evidence"]}
+    require(sum(bool(cited.intersection(g["inspected"])) for g in groups) >= 2,
+            "incomplete cross-batch review")
+    return result
+
+
+def combine(names, reports, joint):
+    """Only code can aggregate decisions. No later model response may override a blocker."""
+    inspected = [p for r in reports for p in r["inspected"]]
+    require(sorted(inspected) == sorted(names), "incomplete review")
+    outcomes = [*reports, joint]
+    primary = max([joint, *reports], key=lambda r: SEVERITY[r["verdict"]])
+    status = primary["verdict"]
+    issues = []
+    for row in outcomes:
+        for issue in row["issues"]:
+            if issue not in issues:
+                issues.append(issue)
+    evidence = []
+    for ref in [*joint["evidence"], *(changed_ref(r) for r in reports)]:
+        if ref not in evidence:
+            evidence.append(ref)
+    basis = f"分 {len(reports)} 批核对 {len(names)} 个文件，并复核跨批次调用关系。" + primary["basis"]
+    if primary != joint:
+        basis += " 联合复核结果为" + {"pass":"未发现新增问题。", "uncertain":"证据不足。",
+                                    "block":"发现关联问题。"}[joint["verdict"]]
+    return dict(verdict=status, inspected=names, summary=primary["summary"], basis=basis,
+                issues=issues, evidence=evidence[:12])
+
+
+def review_change(base, head):
+    names = changed_paths(base, head)
+    chunks = partition(base, head, names)
+    views = [Evidence(base, head, chunk) for chunk in chunks]
+    raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6", base, head, cap=MAX_DIFF)
+    require(b"".join(ev.patch.encode() for ev in views) == raw, "incomplete patch coverage")
+    print(f"Inspecting {len(names)} paths in {len(views)} batch(es).", flush=True)
+    if len(views) == 1:
+        reports = [inspect_batch(views[0], names)]
+    else:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            work = [pool.submit(inspect_batch, ev, names) for ev in views]
+            try:
+                reports = [job.result() for job in work]
+            finally:
+                for job in work:
+                    job.cancel()
+    coverage = [{"files": ev.changed, "verdict": row["verdict"], "evidence": changed_ref(row),
+                 "patch_sha256": hashlib.sha256(ev.patch.encode()).hexdigest()}
+                for ev, row in zip(views, reports, strict=True)]
+    result, joint = reports[0], None
+    if len(reports) > 1:
+        print("All batches covered. Checking cross-file interactions.", flush=True)
+        joint_view = Evidence(base, head, names, joint=True)
+        joint = inspect_joint(joint_view, reports)
+        result = combine(names, reports, joint)
+        views.append(joint_view)
+    files = sorted({path for ev in views for _, path in ev.ranges})
+    return {"files_read":files, "review":result, "batches":coverage,
+            "cross_verdict":joint["verdict"] if joint else None}
+
+
+def assess():
+    pr, base, head = request()
+    nonce = os.environ["CORRELATION"]
+    require(re.fullmatch(r"[0-9a-f]{24}", nonce), "invalid correlation")
+    assessment = review_change(base, head)
+    output = {"schema":2, "pr":pr, "head":head, "base":base, "nonce":nonce,
               "run":int(os.environ["GITHUB_RUN_ID"]), "attempt":int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "policy":os.environ["GITHUB_SHA"], "model":model,"effort":EFFORT,"thinking":"enabled",
-              "files_read":sorted({path for _,path in ev.ranges}), "review":report}
+              "policy":os.environ["GITHUB_SHA"], "model":MODEL,"effort":EFFORT,"thinking":"enabled",
+              **assessment}
     raw = json.dumps(output, ensure_ascii=False).encode()
-    require(len(raw) < 80_000, "oversize verdict")
+    require(len(raw) < 120_000, "oversize verdict")
     Path("decision.json").write_bytes(raw)
-    print(f"{model}: thinking enabled for selection and verdict, effort={EFFORT}.")
-    print(f"Verified evidence for {len(ev.changed)} changed files across {len(ev.ranges)} source views.")
+    print(f"{MODEL}: thinking enabled for selection and verdict, effort={EFFORT}.")
+    print(f"Verified evidence for {len(output['review']['inspected'])} changed files, "
+          f"{len(output['batches'])} batch(es), {len(output['files_read'])} files examined.")
 
 
 if __name__ == "__main__":
@@ -440,10 +638,11 @@ if __name__ == "__main__":
         message = str(problem) if type(problem) is ValueError and str(problem) in (
             "unexpected model", "incomplete review response", "could not verify public Git objects or base moved",
             "no change evidence", "manual review needed", "no verifiable repository context",
-            "incomplete review", "citation outside inspected source", "stale source",
+            "incomplete review", "incomplete cross-batch review", "citation outside inspected source", "stale source",
             "input exceeds review limit", "change requires manual review", "non-regular or oversize change",
             "binary changes require manual review", "review endpoint rejected the request",
             "invalid response fields", "missing review credential", "invalid inspection plan",
+            "incomplete patch coverage",
             "source selection token limit reached", "review token limit reached", "unconfirmed thinking mode",
         ) else type(problem).__name__
         print(f"Review stopped ({message}). No approval issued.", flush=True)

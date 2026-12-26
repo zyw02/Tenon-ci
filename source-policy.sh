@@ -4,11 +4,13 @@ set -euo pipefail
 control=$(cd -- "$(dirname -- "$0")" && pwd -P)
 for name in verify verification/suites.sh verification/check_layout.py; do
     [[ -f $name && ! -L $name && ! -L verification ]]
-    grep -Fxq -- "$(sha256sum "$name")" "$control/entrypoints.sha256" || {
-        echo "Unapproved verification entry point: $name" >&2
-        exit 1
-    }
 done
+# During a transition both complete revisions are valid, never a mix of their scripts.
+actual=$(sha256sum verify verification/suites.sh verification/check_layout.py | paste - - -)
+paste - - - < "$control/entrypoints.sha256" | grep -Fxq -- "$actual" || {
+    echo 'Unapproved verification entry points' >&2
+    exit 1
+}
 [[ -x verify ]]
 git ls-files -z > "$RUNNER_TEMP/paths"
 while IFS= read -r -d '' name; do

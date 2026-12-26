@@ -6,8 +6,8 @@ rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustf
 echo "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" >> "$GITHUB_ENV"
 case "$1" in
     check|interop)
-        node_bin=$(npm exec --yes --package=node@24.16.0 -- node -p process.execPath)
-        [[ $("$node_bin" --version) == v24.16.0 ]]
+        node_bin=$(npm exec --yes --package=node@24.22.3 -- node -p process.execPath)
+        [[ $("$node_bin" --version) == v24.22.3 ]]
         echo "PLUGIN_SDK_NODE=$node_bin" >> "$GITHUB_ENV"
         ;;
     formal)
