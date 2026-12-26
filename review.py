@@ -346,8 +346,12 @@ def assess():
     if controller:
         material["controller_context"] = controller
     require(len(json.dumps(material,ensure_ascii=False)) <= MAX_TEXT, "manual review needed")
-    plan, _ = ask(PLAN, {**material, "index":sorted(ev.trees["head"])}, SELECT, 6000)
+    index = sorted(ev.trees["head"])
+    plan, _ = ask(PLAN, {**material, "index":index}, SELECT, 6000)
     extra = ev.expand(plan["files"])
+    if controller:
+        # Inventory claims must be checked against real Git object paths in the final review too.
+        material["index"] = index
     report, model = ask(JUDGE, {**material, "extra": extra}, REPORT, 12000)
     ev.verify(report)
     output = {"schema":1, "pr":pr, "head":head, "base":base, "nonce":nonce,

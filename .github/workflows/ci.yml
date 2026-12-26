@@ -136,9 +136,16 @@ jobs:
         working-directory: kernel
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/kernel-interop"
+          ./verify source
+          ./verify fetch
+          mkdir "$RUNNER_TEMP/recipient"
+          tar -xf target/kernel-source.tar -C "$RUNNER_TEMP/recipient"
+          cd "$RUNNER_TEMP/recipient/kernel"
+          test ! -e .git
           test ! -e target
           chmod a-w .
           trap 'chmod u+w .' EXIT
+          export VERIFY_OFFLINE=1 CARGO_NET_OFFLINE=true
           ./verify interop
           ./verify benchmark
           test ! -e target
