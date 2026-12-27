@@ -103,60 +103,100 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(result["review"]["inspected"], paths)
         self.assertIsNone(result["cross_verdict"])
 
-    def test_followups_only_supply_new_evidence_and_omit_thinking(self):
-        follow = {"files": [{"version":"base", "path":"case.rs", "anchor":"regression_case"}]}
+    def test_one_lookup_supplies_callers_and_tests_together_then_requires_a_report(self):
+        follow = {"files": [*self.read["files"], {"version":"base", "path":"case.rs", "anchor":"regression_case"}]}
         decision = report([self.path])
         decision["evidence"].append(citation("caller.rs"))
-        info = self.review(reply(self.read), reply(follow), reply(decision))
+        info = self.review(reply(follow), reply(decision))
         calls = self.payloads()
-        self.assertEqual([len(p["messages"]) for p in calls], [2, 4, 6])
-        self.assertEqual(calls[2]["messages"][:4], calls[1]["messages"])
-        self.assertEqual(json.loads(calls[2]["messages"][2]["content"]), self.read)
-        self.assertIn("regression_case", calls[2]["messages"][-1]["content"])
+        self.assertEqual([len(p["messages"]) for p in calls], [2, 4])
+        self.assertEqual(calls[1]["messages"][1], calls[0]["messages"][1])
+        self.assertIn(r.READ_SOURCE, calls[0]["messages"][0]["content"])
+        self.assertNotIn(r.READ_SOURCE, calls[1]["messages"][0]["content"])
+        self.assertIn(r.FINAL_ONLY, calls[1]["messages"][0]["content"])
+        self.assertEqual(json.loads(calls[1]["messages"][2]["content"]), follow)
+        self.assertIn("regression_case", calls[1]["messages"][-1]["content"])
         self.assertIn("called_from_app", calls[1]["messages"][-1]["content"])
-        self.assertNotIn("called_from_app", calls[2]["messages"][-1]["content"])
-        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2, 3])
+        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2])
         self.assertEqual(info["review"], decision)
         for private in (HIDDEN, SENTINEL):
             self.assertNotIn(private, json.dumps([calls, info]))
         for private in (HIDDEN, SENTINEL, self.path, "called_from_app", "decision"):
             self.assertNotIn(private, self.out.getvalue())
 
-    def test_turn_six_recovery_preserves_evidence_and_issues_without_replaying_bad_json(self):
+    def previous(self):
+        return dict(id=10, user={"login":"tenon-kernel-bot"}, state="COMMENT",
+                    dismissed=False, commit_id=self.base,
+                    body=f"<!-- kernel-review-v2 12 1 {self.base} -->\n**需修改** · model\n"
+                         "\n**修改意见**\n- 本次 [caller.rs:1](https://example.invalid/)　P2 回归\n"
+                         "\n**核对依据**\nold private rationale")
+
+    def test_recheck_previous_finding_against_current_code_and_still_review_every_file(self):
+        row = self.previous()
+        self.open.return_value = io.BytesIO(json.dumps([row]).encode())
+        hints = r.prior_findings(13, self.head)
+        self.assertEqual(hints, [dict(path="caller.rs", previous_line=1, finding="P2 回归")])
+        self.assertEqual(self.open.call_args.args, (r.REVIEWS.format(13),))
+        self.assertEqual(self.open.call_args.kwargs, {"timeout":8})
+        self.open.reset_mock()
+        self.open.return_value = reply(report([self.path], "block"))
+        with contextlib.redirect_stdout(self.out):
+            result = r.review_change(self.base, self.head, prior=hints)
+        self.assertEqual(result["review"]["verdict"], "block")
+        payload, = self.payloads()
+        data = json.loads(payload["messages"][1]["content"])
+        self.assertEqual(data["prior_findings"], hints)
+        self.assertIn("called_from_app", json.dumps(data["sources"]))
+        self.assertIn("entry_point", data["patch"])
+        self.assertNotIn("old private rationale", json.dumps(payload))
+        self.assertNotIn("回归", self.out.getvalue())
+
+    def test_unavailable_spoofed_or_obsolete_history_has_no_effect(self):
+        row = self.previous()
+        for rows in ([], [{"id":1}], [{**row, "user":{"login":"outsider"}}],
+                     [{**row, "dismissed":True}], [{**row, "commit_id":self.head}],
+                     [{**row, "commit_id":"d"*40, "body":row["body"].replace(self.base, "d"*40)}],
+                     [row, {**row, "id":11, "body":row["body"].replace("需修改","评审通过")}]):
+            self.open.return_value = io.BytesIO(json.dumps(rows).encode())
+            self.assertEqual(r.prior_findings(13, self.head), [])
+        self.open.side_effect = TimeoutError()
+        self.assertEqual(r.prior_findings(13, self.head), [])
+
+    def test_consolidated_lookup_recovery_preserves_sources_and_issues_without_replaying_bad_json(self):
         reads = []
         for i in range(5):
             path = f"dependency{i}.rs"
             (self.root/path).write_text(f"fn site_{i}() {{}}\n")
-            reads.append({"files": [{"version":"head", "path":path, "anchor":f"site_{i}"}]})
+            reads.append({"version":"head", "path":path, "anchor":f"site_{i}"})
         self.base = self.commit()
         (self.root/self.path).write_text("fn entry_point() { site_4(); }\n")
         self.head = self.commit()
         decision = report(r.changed_paths(self.base, self.head), "block")
         decision["evidence"].append(citation("dependency4.rs"))
         invalid = '{"files":[{"path":"private-broken-answer", "anchor":"println!("abc")"}]}'
-        info = self.review(*(reply(req) for req in reads), raw_reply(invalid), reply(decision))
+        info = self.review(reply({"files":reads}), raw_reply(invalid), reply(decision))
         calls = self.payloads()
-        self.assertEqual(len(calls), 7)
+        self.assertEqual(len(calls), 3)
         before, after = [p["messages"] for p in calls[-2:]]
         self.assertEqual(before[:-1], after[:-1])
         last = json.loads(after[-1]["content"])
         self.assertEqual(last.pop("reply_format")["attempt"], 1)
         self.assertEqual(last, json.loads(before[-1]["content"]))
-        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2, 3, 4, 5, 6, 6])
+        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2, 2])
         self.assertEqual(info["review"], decision)
         self.assertEqual(len(info["batches"]), 1)
         for private in (SENTINEL, HIDDEN, "private-broken-answer"):
             self.assertNotIn(private, json.dumps(calls) + self.out.getvalue())
 
-    def test_retry_can_supply_another_valid_read_before_the_verdict(self):
+    def test_new_queries_do_not_restart_browsing_after_the_consolidated_read(self):
         second = {"files": [{"version":"head", "path":"case.rs", "anchor":"regression_case"}]}
-        info = self.review(reply(self.read), raw_reply('{"files":'), reply(second),
-                           reply(report([self.path])))
+        info = self.review(reply(self.read), reply(second), reply(report([self.path], "uncertain")))
         prev, final = [p["messages"] for p in self.payloads()[-2:]]
-        self.assertEqual(final[:-2], prev)
-        self.assertEqual(json.loads(final[-2]["content"]), second)
-        self.assertIn("regression_case", final[-1]["content"])
-        self.assertEqual(info["review"]["verdict"], "pass")
+        self.assertEqual(final[:-1], prev[:-1])
+        self.assertNotIn("regression_case", final[-1]["content"])
+        self.assertNotIn("case.rs", info["files_read"])
+        self.assertEqual(info["review"]["verdict"], "uncertain")
+        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2, 2])
 
     def test_invalid_syntax_uses_one_shared_retry_budget_across_turns(self):
         bad = '{"verdict":"pass",'
@@ -190,13 +230,82 @@ class ConversationTests(unittest.TestCase):
                 self.review(failed, reply(valid))
             self.assertEqual(self.open.call_count, n + 1)
 
-    def test_unknown_path_or_repetition_does_not_authorize_or_loop(self):
+    def test_invalid_lookup_can_be_corrected_once_without_echoing_any_untrusted_values(self):
+        ref = self.read["files"][0]
+        for invalid in ([], [ref]*15, [{**ref, "path":"../private-file"}],
+                        [{**ref, "anchor":"x"*161}], [{**ref, "version":"future"}],
+                        [{**ref, "anchor":"missing-anchor"}]):
+            with self.subTest(invalid=invalid):
+                info = self.review(reply({"files":invalid}), reply(self.read), reply(report([self.path])))
+                self.assertEqual(info["review"]["verdict"], "pass")
+                self.assertIn("caller.rs", info["files_read"])
+                self.assertEqual([m["turn"] for m in self.metrics()[-3:]], [1, 1, 2])
+                for private in ("../private-file", "missing-anchor", "x"*161):
+                    self.assertNotIn(private, json.dumps(self.payloads()) + self.out.getvalue())
+
+    def test_unknown_or_repeated_request_never_authorizes_a_pass_or_loops(self):
         bad = {"files": [{"version":"head", "path":"../file", "anchor":""}]}
-        with self.assertRaises(ValueError):
-            self.review(reply(bad))
-        with self.assertRaisesRegex(ValueError, "no new source"):
-            self.review(reply(self.read), reply(self.read), reply(report([self.path])))
-        self.assertEqual(self.open.call_count, 3)
+        for actions in ([bad, report([self.path])], [bad, bad],
+                        [self.read, self.read, report([self.path])], [self.read]*3):
+            before = self.open.call_count
+            with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
+                self.review(*[reply(a) for a in actions], reply(report([self.path])))
+            self.assertEqual(self.open.call_count, before + len(actions))
+
+    def test_invalid_request_cannot_make_unsent_line_citable(self):
+        bad = {"files": [*self.read["files"], {"version":"head","path":"case.rs","anchor":"invalid"}]}
+        corrected = {"files": [{"version":"head","path":"case.rs","anchor":""}]}
+        decision = report([self.path])
+        decision["evidence"].append(citation("caller.rs"))
+        with self.assertRaisesRegex(ValueError, "citation outside"):
+            self.review(reply(bad), reply(corrected), reply(decision))
+
+    def test_last_file_and_anchor_are_present_even_with_long_lines_in_all_fourteen_files(self):
+        requests = []
+        for i in range(14):
+            name = f"case{i:02}.rs"
+            (self.root/name).write_text(("x"*250+"\n")*80 + f"fn check_{i}() {{}}\n")
+            requests.append({"version":"head","path":name,"anchor":f"check_{i}()"})
+        self.base = self.commit()
+        (self.root/self.path).write_text("fn changed() {}\n")
+        self.head = self.commit()
+        self.review(reply({"files":requests}), reply(report([self.path])))
+        extra = json.loads(self.payloads()[-1]["messages"][-1]["content"])["additional_sources"]
+        self.assertEqual(len(extra), 14)
+        self.assertTrue(all(f"81 fn check_{i}()" in src["lines"] for i,src in enumerate(extra)))
+        self.assertLessEqual(sum(len(x["lines"]) for x in extra), r.MAX_CONTEXT)
+
+    def test_initial_evidence_includes_both_touched_implementation_and_unchanged_callers(self):
+        path = self.root/self.path
+        path.write_text("pub fn target_method() {}\n" + "// old\n"*1200)
+        (self.root/"case.rs").write_text("fn regression_case() { api.target_method(); }\n")
+        (self.root/"caller.rs").write_text("fn call() { obj.target_method(); }\n")
+        self.base = self.commit()
+        path.write_text(path.read_text().replace("target_method()", "target_method(arg: usize)") + "// end\n")
+        self.head = self.commit()
+        (self.root/"caller.rs").write_text("fn local_only() {}\n")
+        decision = report([self.path])
+        decision["evidence"].append(citation("caller.rs"))
+        self.review(reply(decision))
+        payload, = self.payloads()
+        material = json.loads(payload["messages"][-1]["content"])
+        text = json.dumps(material["sources"])
+        self.assertIn("1202 // end", text)
+        self.assertIn("api.target_method()", text)
+        self.assertIn("obj.target_method()", text)
+        self.assertNotIn("local_only", text)
+        self.assertLessEqual(len(r.compact(material).encode()), r.PREFETCH_BYTES)
+
+    def test_optional_prefetch_never_removes_any_diff_or_authorizes_an_unsent_reference(self):
+        with patch.object(r, "PREFETCH_BYTES", 0):
+            self.review(reply(report([self.path])))
+            material = json.loads(self.payloads()[0]["messages"][-1]["content"])
+            self.assertIn("fn entry_point()", material["patch"])
+            self.assertNotIn("called_from_app", json.dumps(material["sources"]))
+            decision = report([self.path])
+            decision["evidence"].append(citation("caller.rs"))
+            with self.assertRaisesRegex(ValueError, "citation outside"):
+                self.review(reply(decision))
 
     def test_truncation_logs_only_counts_and_respects_the_model_ceiling(self):
         cut = reply(report([self.path]), reason="length", outputs=393216, thinking=393210)
