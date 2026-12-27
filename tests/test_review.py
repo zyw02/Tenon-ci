@@ -28,6 +28,12 @@ def reply(answer, *, reason="stop", inputs=5000, outputs=600, thinking=470):
     }).encode())
 
 
+def raw_reply(content, **kwargs):
+    data = json.loads(reply(None, **kwargs).read())
+    data["choices"][0]["message"]["content"] = content
+    return io.BytesIO(json.dumps(data).encode())
+
+
 def citation(path):
     return {"version": "head", "path": path, "line": 1, "detail": "source"}
 
@@ -115,6 +121,74 @@ class ConversationTests(unittest.TestCase):
             self.assertNotIn(private, json.dumps([calls, info]))
         for private in (HIDDEN, SENTINEL, self.path, "called_from_app", "decision"):
             self.assertNotIn(private, self.out.getvalue())
+
+    def test_turn_six_recovery_preserves_evidence_and_issues_without_replaying_bad_json(self):
+        reads = []
+        for i in range(5):
+            path = f"dependency{i}.rs"
+            (self.root/path).write_text(f"fn site_{i}() {{}}\n")
+            reads.append({"files": [{"version":"head", "path":path, "anchor":f"site_{i}"}]})
+        self.base = self.commit()
+        (self.root/self.path).write_text("fn entry_point() { site_4(); }\n")
+        self.head = self.commit()
+        decision = report(r.changed_paths(self.base, self.head), "block")
+        decision["evidence"].append(citation("dependency4.rs"))
+        invalid = '{"files":[{"path":"private-broken-answer", "anchor":"println!("abc")"}]}'
+        info = self.review(*(reply(req) for req in reads), raw_reply(invalid), reply(decision))
+        calls = self.payloads()
+        self.assertEqual(len(calls), 7)
+        before, after = [p["messages"] for p in calls[-2:]]
+        self.assertEqual(before[:-1], after[:-1])
+        last = json.loads(after[-1]["content"])
+        self.assertEqual(last.pop("reply_format")["attempt"], 1)
+        self.assertEqual(last, json.loads(before[-1]["content"]))
+        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2, 3, 4, 5, 6, 6])
+        self.assertEqual(info["review"], decision)
+        self.assertEqual(len(info["batches"]), 1)
+        for private in (SENTINEL, HIDDEN, "private-broken-answer"):
+            self.assertNotIn(private, json.dumps(calls) + self.out.getvalue())
+
+    def test_retry_can_supply_another_valid_read_before_the_verdict(self):
+        second = {"files": [{"version":"head", "path":"case.rs", "anchor":"regression_case"}]}
+        info = self.review(reply(self.read), raw_reply('{"files":'), reply(second),
+                           reply(report([self.path])))
+        prev, final = [p["messages"] for p in self.payloads()[-2:]]
+        self.assertEqual(final[:-2], prev)
+        self.assertEqual(json.loads(final[-2]["content"]), second)
+        self.assertIn("regression_case", final[-1]["content"])
+        self.assertEqual(info["review"]["verdict"], "pass")
+
+    def test_invalid_syntax_uses_one_shared_retry_budget_across_turns(self):
+        bad = '{"verdict":"pass",'
+        with self.assertRaisesRegex(ValueError, "invalid model JSON"):
+            self.review(raw_reply(bad), reply(self.read), raw_reply(bad), raw_reply(bad),
+                        reply(report([self.path])))
+        self.assertEqual(self.open.call_count, 4)
+        self.assertEqual([m["turn"] for m in self.metrics()], [1, 1, 2, 2])
+        self.assertNotIn(bad, self.out.getvalue())
+
+    def test_format_retry_obeys_the_shared_token_budget(self):
+        with patch.object(r,"MAX_COMPLETION_TOTAL",700):
+            self.review(raw_reply("bad syntax", outputs=600), reply(report([self.path]), outputs=100))
+        self.assertEqual([p["max_tokens"] for p in self.payloads()], [700, 100])
+        with patch.object(r,"MAX_COMPLETION_TOTAL",600), self.assertRaisesRegex(ValueError,"budget"):
+            self.review(raw_reply("bad syntax", outputs=600))
+        self.assertEqual(self.open.call_count, 3)
+
+    def test_format_retry_does_not_relax_verdict_evidence_or_envelope_checks(self):
+        valid = report([self.path])
+        for failed in (reply({**valid, "inspected":[]}), reply({**valid,"issues":[citation(self.path)]}),
+                       reply({**valid, "evidence":[{**citation(self.path), "line":101}]})):
+            n = self.open.call_count
+            with self.assertRaises(ValueError):
+                self.review(raw_reply("bad syntax"), failed, reply(valid))
+            self.assertEqual(self.open.call_count, n + 2)
+        for failed in (raw_reply('{"files":[],"files":[]}'), io.BytesIO(b'invalid envelope'),
+                       raw_reply('{"bad":"' + SENTINEL), raw_reply("bad syntax", reason="length")):
+            n = self.open.call_count
+            with self.assertRaises(ValueError):
+                self.review(failed, reply(valid))
+            self.assertEqual(self.open.call_count, n + 1)
 
     def test_unknown_path_or_repetition_does_not_authorize_or_loop(self):
         bad = {"files": [{"version":"head", "path":"../file", "anchor":""}]}
