@@ -18,7 +18,7 @@ import zlib
 if __name__ == "__main__":
     # Isolated Python (-I) omits the script directory. Only import the pinned controller.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from review_stream import progress, read_stream
+from review_stream import StreamInterrupted, progress, read_stream
 
 SOURCE = "https://git.xiling.dev/Tenon/kernel.git"
 REVIEWS = "https://git.xiling.dev/api/v1/repos/Tenon/kernel/pulls/{}/reviews?limit=50"
@@ -894,7 +894,8 @@ class Budget:
         self.prompts = {}
         self.usage = dict(responses=0, prompt_tokens=0, completion_tokens=0,
                           reasoning_tokens=0, elapsed_ms=0, lookups=0, lookup_counts={},
-                          format_retries=0, prompt_cache_hit_tokens=0, prompt_cache_miss_tokens=0)
+                          format_retries=0, stream_retries=0,
+                          prompt_cache_hit_tokens=0, prompt_cache_miss_tokens=0)
 
     def measure(self, inputs, outputs, reasoning, elapsed_ms, hit, miss):
         self.usage["responses"] += 1
@@ -925,11 +926,24 @@ class Budget:
                         self.inputs - tokens, MAX_MATERIAL - size)
         return max(0, remaining - 8192 - 2048 * MAX_READS)
 
+    def has_room(self, estimate):
+        return self.calls < 2 * MAX_BATCHES + 2 and self.inputs >= estimate and self.outputs > 0
+
     def allow(self, estimate, requested):
-        require(self.calls < 2 * MAX_BATCHES + 2 and self.inputs >= estimate and self.outputs > 0,
-                "review budget exhausted")
+        require(self.has_room(estimate), "review budget exhausted")
         self.calls += 1
         return min(requested, self.outputs, REPORT_TOKENS)
+
+    def reserve_interruption(self, estimate, ceiling):
+        # No terminal usage frame. Reserve upper bounds separately from measured
+        # tokens and never buy a new budget by retrying or switching batches.
+        if (self.usage["stream_retries"] or self.inputs < CONTEXT_WINDOW + estimate
+                or self.outputs <= ceiling or not self.has_room(estimate)):
+            return False
+        self.charge(CONTEXT_WINDOW, ceiling)
+        self.usage.update(stream_retries=1, reserved_prompt_tokens=CONTEXT_WINDOW,
+                          reserved_completion_tokens=ceiling)
+        return True
 
     def charge(self, inputs, outputs):
         self.inputs -= inputs
@@ -996,7 +1010,8 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     require(re.fullmatch(r"(?:[01]+|joint|check)", batch), "invalid review batch")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     started = time.monotonic()
-    for idx in range(2):
+    http_retried = False
+    while True:
         ceiling = budget.allow(estimate, limit)
         payload = {"model": MODEL, "thinking": {"type": "enabled"}, "reasoning_effort": EFFORT,
                    "messages": messages, "response_format": {"type": "json_object"},
@@ -1020,6 +1035,17 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
                     require(0 < len(raw) <= 4_000_000, "invalid response size")
                     data = json.loads(raw, object_pairs_hook=unique_object)
             break
+        except StreamInterrupted as error:
+            retry = error.retryable and budget.reserve_interruption(estimate, ceiling)
+            print("Review interruption " + compact(dict(**ids, **error.metrics, retry=int(retry),
+                  max_tokens=ceiling)), flush=True)
+            if not retry:
+                error.metrics.update(ids)
+                raise
+            # Same prompt, validated sources and conversation. Never append partial
+            # provider bytes, restart source selection or take a second vote.
+            progress.send("retry", **ids, **error.metrics, interrupted=1, retries=1)
+            time.sleep(7)
         except urllib.error.HTTPError as e:
             progress.send("http", **ids, status=e.code)
             print(f"Review endpoint HTTP {e.code}", flush=True)
@@ -1028,12 +1054,14 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
             if e.code == 400 and context_error(e):
                 # Keep the whole input. First shrink only the reply reservation to the
                 # provider's high-thinking default before treating the input as too big.
-                if auto and not idx and ceiling > DEFAULT_THINKING_TOKENS:
+                if auto and not http_retried and ceiling > DEFAULT_THINKING_TOKENS:
+                    http_retried = True
                     limit = DEFAULT_THINKING_TOKENS
                     continue
                 raise ContextFull("model input exceeds context") from None
-            if e.code not in (429,502,503,504) or idx:
+            if e.code not in (429,502,503,504) or http_retried:
                 raise ValueError("review endpoint rejected the request") from None
+            http_retried = True
             time.sleep(7)
     require(data.get("model") == MODEL, "unexpected model")
     choices = data.get("choices")
@@ -1513,6 +1541,7 @@ def review_change(base, head, *, prior=()):
         result = combine(names, reports, joint)
         views.append(joint_view)
     files = sorted({path for ev in views for _, path in ev.ranges})
+    budget.usage["requests"] = budget.calls
     return {"files_read":files, "review":result, "batches":coverage, "usage":budget.usage,
             "cross_verdict":joint["verdict"] if joint else None}
 
@@ -1543,7 +1572,7 @@ def assess():
     require(len(raw) < 120_000, "oversize verdict")
     Path("decision.json").write_bytes(raw)
     progress.send("verified", changed=len(output["review"]["inspected"]),
-                  examined=len(output["files_read"]), requests=output["usage"]["responses"])
+                  examined=len(output["files_read"]), requests=output["usage"]["requests"])
     print(f"{MODEL}: thinking enabled for all review turns, effort={EFFORT}.")
     print(f"Verified evidence for {len(output['review']['inspected'])} changed files, "
           f"{len(output['files_read'])} files examined.")
@@ -1579,6 +1608,8 @@ if __name__ == "__main__":
                   "review account balance insufficient": "account_error",
                   "review account unavailable": "account_error", "review account check unavailable": "account_error"}
         flags = {causes[message]: 1} if message in causes else {}
+        if isinstance(problem, StreamInterrupted):
+            flags.update(problem.metrics)
         progress.send("failed", timeout=int(isinstance(problem, TimeoutError)), **flags)
         print(f"Review stopped ({message}). No approval issued.", flush=True)
         sys.exit(1)

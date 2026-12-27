@@ -14,7 +14,8 @@ const keys = new Set(('request turn joint checking changed examined requests inp
   'reasoning_bytes answer_bytes first_ms status prompt_tokens completion_tokens reasoning_tokens ' +
   'elapsed_ms cache_hit stopped truncated retries requested resolved matched whole_file fields ' +
   'version path_not_in_tree anchor_not_found anchor_too_long anchor_outside_excerpt unreadable ' +
-  'empty_file invalid_count over_limit repeated timeout interrupted invalid_stream invalid_lookup ' +
+  'empty_file invalid_count over_limit repeated timeout interrupted eof incomplete_read connection_lost finished ' +
+  'invalid_stream invalid_lookup ' +
   'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error').split(' '))
 
 function parse(line) {

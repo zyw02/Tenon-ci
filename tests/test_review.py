@@ -112,6 +112,43 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(result["review"]["inspected"], paths)
         self.assertIsNone(result["cross_verdict"])
 
+    def test_interrupted_followup_reuses_sources_and_never_replays_partial_text(self):
+        from test_stream import THINK, stream
+        decision = report([self.path])
+        decision["evidence"].append(citation("caller.rs"))
+        with patch.object(r,"time",monotonic=r.time.monotonic) as clock,patch.object(r.progress,"send") as progress:
+            result = self.review(reply(self.read,inputs=91089,outputs=73121,thinking=73025),
+                                 stream(THINK),reply(decision))
+        first, lost, recovered = self.payloads()
+        self.assertEqual(len(first["messages"]),2)
+        self.assertEqual(len(lost["messages"]),4)
+        self.assertEqual(lost["messages"],recovered["messages"])
+        self.assertIn("called_from_app",lost["messages"][-1]["content"])
+        self.assertNotIn(HIDDEN,json.dumps(recovered)+self.out.getvalue())
+        self.assertEqual(lost["max_tokens"],r.REPORT_TOKENS)
+        self.assertEqual(recovered["max_tokens"],r.MAX_COMPLETION_TOTAL-73121-r.REPORT_TOKENS)
+        self.assertEqual(result["review"]["verdict"],"pass")
+        usage=result["usage"]
+        self.assertEqual((usage["requests"],usage["responses"],usage["lookups"]),(3,2,1))
+        self.assertEqual((usage["stream_retries"],usage["format_retries"]),(1,0))
+        self.assertEqual(usage["prompt_tokens"],91089+5000)
+        self.assertEqual(usage["completion_tokens"],73121+600)
+        self.assertEqual(usage["reserved_prompt_tokens"],r.CONTEXT_WINDOW)
+        self.assertEqual(usage["reserved_completion_tokens"],r.REPORT_TOKENS)
+        clock.sleep.assert_called_once_with(7)
+        retry,=[call.kwargs for call in progress.call_args_list if call.args[0]=="retry"]
+        self.assertEqual((retry["turn"],retry["request"],retry["interrupted"],retry["eof"]),(2,2,1,1))
+        self.assertEqual([metric["request"] for metric in self.metrics()],[1,3])
+
+    def test_disconnect_during_corroboration_must_still_confirm_the_finding(self):
+        from test_stream import THINK, stream
+        with patch.object(r,"time",monotonic=r.time.monotonic):
+            result=self.review(reply(report([self.path],"block")),stream(THINK),checked())
+        self.assertEqual(result["review"]["verdict"],"block")
+        self.assertEqual(result["usage"]["confirmed_findings"],1)
+        _, before, after=self.payloads()
+        self.assertEqual(before["messages"],after["messages"])
+
     def test_one_lookup_supplies_callers_and_tests_together_then_requires_a_report(self):
         follow = {"files": [*self.read["files"], {"version":"base", "path":"case.rs", "anchor":"regression_case"}]}
         decision = report([self.path])
