@@ -85,9 +85,65 @@ class SourcePolicy(unittest.TestCase):
         path.symlink_to("contracts.py")
         self.inspect(None)
 
+    def test_update_allows_both_versions_but_never_a_mixture(self):
+        table = self.script.with_name("contracts.sha256")
+        previous = table.read_text()
+        first, last = self.source / EXTRA[0], self.source / EXTRA[-1]
+        first.write_text("# new runner\n")
+        last.write_text("# new results\n")
+        table.write_text(previous + self.digest(BOOT + EXTRA))
+        self.inspect("true")
+        last.write_text("# contract policy\n")
+        self.inspect(None)
+        first.write_text("# contract policy\n")
+        self.inspect("true")
+
     def test_approved_contract_digests_include_an_entire_group(self):
         rows = (CONTROL / "contracts.sha256").read_text().splitlines()
-        self.assertEqual([line.split("  ")[1] for line in rows], list(BOOT + EXTRA))
+        names = BOOT + EXTRA
         groups = (CONTROL / "entrypoints.sha256").read_text().splitlines()
         self.assertEqual(len(groups) % len(BOOT), 0)
-        self.assertIn(rows[:3], [groups[i:i+3] for i in range(0, len(groups), 3)])
+        self.assertTrue(rows)
+        for start in range(0, len(rows), len(names)):
+            revision = rows[start:start + len(names)]
+            self.assertEqual([line.split("  ")[1] for line in revision], list(names))
+            self.assertIn(revision[:3], [groups[i:i+3] for i in range(0, len(groups), 3)])
+
+
+class OptionalVerification(unittest.TestCase):
+    def test_no_default_proof_job_or_dependency(self):
+        workflow = (CONTROL / ".github/workflows/ci.yml").read_text()
+        regular, optional = workflow.split("\n  contracts:\n")
+        self.assertIn("./verify check", regular)
+        self.assertIn("./verify interop", regular)
+        self.assertIn("./verify benchmark", regular)
+        self.assertNotRegex(regular, r"(?m)^ +needs:.*contracts")
+        self.assertNotIn("./verify pr", workflow)
+        for suite in ("merge", "formal", "all"):
+            self.assertNotIn("./verify " + suite, regular)
+        guard = optional.split("if: >-", 1)[1].split("runs-on:", 1)[0].strip()
+        self.assertTrue(guard.startswith("(inputs.mode == 'merge' || inputs.mode == 'formal')"))
+        self.assertEqual(guard.count("inputs.mode"), 2)
+        self.assertIn('./verify merge --base "$BASE"', optional)
+        self.assertIn("./verify formal", optional)
+
+    def test_normal_setup_does_not_fetch_proof_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+
+            def stub(name, body):
+                path = directory / name
+                path.write_text("#!/bin/sh\n" + body + "\n")
+                path.chmod(0o755)
+
+            stub("rustup", "exit 0")
+            stub("npm", 'echo "$TEST_NODE"')
+            stub("node", "echo v24.22.3")
+            stub("curl", "exit 65")
+            env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], TEST_NODE=str(directory / "node"),
+                       RUNNER_TEMP=tmp, GITHUB_ENV=str(directory / "output"))
+            for mode in ("check", "interop"):
+                subprocess.run(["bash", str(CONTROL / "setup.sh"), mode], cwd=tmp, env=env, check=True)
+            values = (directory / "output").read_text().splitlines()
+            self.assertEqual(values, ["RUSTUP_TOOLCHAIN=1.98.1", "PLUGIN_SDK_NODE=" + env["TEST_NODE"]] * 2)
+            self.assertFalse(list(directory.glob("tools.*")))

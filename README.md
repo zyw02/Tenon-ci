@@ -1,24 +1,22 @@
 # Tenon-ci
 
-本仓库托管 [kernel](https://git.xiling.dev/Tenon/kernel) 的检查与只读评审。开发者在源码根目录执行 `./verify`，无需安装本仓库或配置平台账号。
+本仓库托管 [kernel](https://git.xiling.dev/Tenon/kernel) 的常规检查和只读评审。开发者可直接提 PR。形式化验证按需运行，普通 PR 和主干检查都不安装证明工具，也不等待证明结果。
 
 | 触发方式 | 执行内容 |
 | --- | --- |
-| `ci` | 校验 PR 提交或队列合并树，并行运行 `./verify pr`、`./verify check` 和 `./verify interop`，联调作业另查两插件的千次调用 |
+| `ci` | 核对 PR 提交或队列合并树，并行执行 `./verify check` 与 `./verify interop`，联调作业另查双插件千次调用 |
 | `review` | 从公开 Git 对象读取本次改动、调用方和测试。评审不执行 PR 代码，报告关联提交、基线及候选源码树 |
-| `main` | 复核已发布提交和首轮契约，在空白 Cargo 缓存中从同一 [源仓库](https://git.xiling.dev/Tenon/kernel) 按提交号拉取依赖，验证独立使用方 |
-| `merge` | 按需核对含最新基线的 PR 或队列候选，并执行 `./verify merge --base "$BASE"` |
-| `formal` | 按需在固定的已发布提交或 PR 候选上执行无筛选的 `./verify formal` |
+| `main` | 在已发布提交上执行常规检查，另用空白 Cargo 缓存从 [源仓库](https://git.xiling.dev/Tenon/kernel) 按提交号拉取依赖，验证独立使用方 |
+| `merge` | 显式请求时在干净的合并候选上运行 `./verify merge --base "$BASE"` |
+| `formal` | 显式请求时对固定的已发布提交或 PR 候选运行完整的 `./verify formal` |
 
-## 首轮与合并验收
+## 可选的形式化验证
 
-可以先开 PR。首轮运行两套 Verus 正向证明、随包的 Z3 和整个十一项联合测试集。它独立于原有两组集成检查，更新同一条 PR 时取消旧的 `ci` 运行。评审、已发布版本和显式发起的合并及全量检查各自独立。常规 `ci` 与 `main` 不触发整套变异。准备工具和等待执行机的时间与检查本身分开计算。
+在本地源码根目录可用 `./verify pr` 快速核对两套 Verus 证明、随包的 Z3 和联合回归，也可只用 `./verify merge --plan` 查看受影响的检查。这些命令无需平台账号。常规流程保留源码入口校验、Rust、SDK、联调和评审，同一条 PR 的新推送会取消过时的 `ci` 运行。
 
-`merge` 和 `formal` 都是受保护工作流的显式输入。对 PR 使用与同轮 `ci` 一致的 `pr`、`head`、`base`，有前序候选时一并提供 `plan` 和 `proof`。每次请求单独生成 `nonce`。对已发布版本运行 `formal` 时指定 `pr=0`、`head=base=已发布提交号`，留空队列参数。周期性复验可由中转服务用这个入口提交固定版本。发布前还应独立运行 `./verify all`。
+需要独立复验时，可在受保护工作流中单独选择 `merge` 或 `formal`。这两种运行与普通 CI 隔离，不加入 PR 的合并条件。对 PR 使用与同轮 `ci` 一致的 `pr`、`head`、`base`，有前序候选时一并提供 `plan` 和 `proof`。每次请求单独生成 `nonce`。对已发布版本运行 `formal` 时指定 `pr=0`、`head=base=已发布提交号`，留空队列参数。要在本地复验发布候选，可运行 `./verify all`。
 
-首轮和合并作业先打印检查计划，随后执行相应入口。打开 `Contract evidence` 查看工具版本、运行摘要和首个异常，下载 `contracts-运行编号-尝试次数` 可查计划、逐命令记录及原始日志，保留 14 天。日志缺失、未完成或超时均不能放行。只有对应命令完整退出且退出码为 0 才可以报告该范围通过。工具版本与结果字段见[验证手册](https://git.xiling.dev/Tenon/kernel/src/branch/main/verification/README.md)。
-
-这些输入本身不会改写中转服务的合并策略。启用合并门禁前，先在中转端核准控制提交，要求同一基线、候选树、策略与请求标识对应的 `merge` 完成。未接通自动派发时应独立复核合并候选并保留证据。主干周期性复验需由维护方配置派发。
+打开 `Requested contract verification` 查看工具版本和运行摘要。下载 `contracts-运行编号-尝试次数` 可查执行计划、逐命令记录和原始日志，保留 14 天。仅当相应命令完整退出且退出码为 0，才能报告该范围通过。日志缺失、取消和超时按未完成记录。详见[验证手册](https://git.xiling.dev/Tenon/kernel/src/branch/main/verification/README.md)。
 
 ## 多条 PR 同时提交
 
@@ -84,6 +82,6 @@ Actions 中的 `Review lookup` 按原因记录补读条目数，`matched` 表示
 
 - `checkout.sh` 校验来源、提交和合并树，`source-policy.sh` 检查源码目录及验证入口。工具版本与下载校验值见 `setup.sh`。
 - 修改验证入口时，按 `sha256sum verify verification/suites.sh verification/check_layout.py` 的顺序在此仓核准整组三个摘要。旧版和新版可在切换期间并存，禁止混用。切换完成后移除旧组。
-- 新版入口还须按 `sha256sum verify verification/suites.sh verification/check_layout.py verification/acceptance.py verification/contracts.py verification/contracts.toml verification/evidence.py` 的顺序更新 `contracts.sha256`。控制仓库先接纳新旧整组，随后更新源仓库。基线已经包含新入口后，不允许候选退回旧入口。旧版本仍执行原有 CI，显式合并或全量请求在旧版本上会报错。
+- 新版入口还须按 `sha256sum verify verification/suites.sh verification/check_layout.py verification/acceptance.py verification/contracts.py verification/contracts.toml verification/evidence.py` 的顺序在 `contracts.sha256` 中按七行一组登记。切换时先让控制仓库接纳新旧两组，再更新源仓库。基线已经包含新入口后，不允许候选退回旧入口。旧版本仍执行原有 CI，显式合并或全量请求在旧版本上会报错。
 - 出现路由遗漏时先独立触发 `formal` 并保留原有集成检查，更新规则和回归测试后重新核准。避免仅回滚控制仓库导致已启用的新入口无法被识别。
 - 控制分支更新后，维护者需要核对并更新合并端信任的提交号。仅来自该版本、对应本轮请求且完整通过的检查可用于合并。

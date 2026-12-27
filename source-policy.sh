@@ -31,12 +31,18 @@ fi
 # Only the previously approved launcher decides whether this revision supports
 # contract checks. A missing or mixed-in dispatcher must not downgrade the job.
 contracts=false
-files=(verification/{acceptance,contracts,evidence}.py verification/contracts.toml)
+files=(verification/{acceptance,contracts}.py verification/contracts.toml verification/evidence.py)
 if grep -Fq 'verification/acceptance.py' verify; then
     for file in "${files[@]}"; do
         [[ -f $file && ! -L $file ]]
     done
-    sha256sum --check --strict "$control/contracts.sha256"
+    # Accept a complete approved revision during a verifier upgrade, never a mixture.
+    actual=$(sha256sum verify verification/suites.sh verification/check_layout.py \
+             "${files[@]}" | paste - - - - - - -)
+    paste - - - - - - - < "$control/contracts.sha256" | grep -Fxq -- "$actual" || {
+        echo 'Unapproved contract verification entry points' >&2
+        exit 1
+    }
     contracts=true
 else
     for file in "${files[@]}"; do

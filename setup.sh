@@ -10,7 +10,7 @@ case "$1" in
         [[ $("$node_bin" --version) == v24.22.3 ]]
         echo "PLUGIN_SDK_NODE=$node_bin" >> "$GITHUB_ENV"
         ;;
-    pr|formal) ;;
+    formal) ;;
     *) exit 2 ;;
 esac
 if [[ $1 == check || $1 == interop ]]; then exit 0; fi
@@ -27,7 +27,6 @@ for entry in verus rust_verify z3 libverus_builtin.rlib libverus_builtin_macros.
     unzip -q verus.zip "verus-x86-linux/$entry"
 done
 echo "AIOS_VERUS=$work/verus-x86-linux/verus" >> "$GITHUB_ENV"
-if [[ $1 == pr ]]; then exit 0; fi
 
 curl -fsSL --retry 3 --proto '=https' \
     https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output tla2tools.jar
