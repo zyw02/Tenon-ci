@@ -209,6 +209,17 @@ class ConversationTests(unittest.TestCase):
             self.assertIn('172 cmd.args(["--lib", "--crate-type=dylib"])',lines)
             self.assertIn('189     .arg("--")',lines)
             self.assertLess(lines.index("--crate-type"), lines.index('.arg("--")'))
+            fixture = data["controller_cargo_fixture"]
+            self.assertIn("export RUSTUP_TOOLCHAIN="+fixture["cargo"],
+                          (Path(r.__file__).parent/"setup.sh").read_text().splitlines())
+            plain, dylib, encoded, rendered = fixture["observations"]
+            self.assertEqual(plain["crate_types"],["lib"])
+            self.assertEqual(dylib["crate_types"],["dylib"])
+            self.assertIn(".so",dylib["file_extensions"])
+            self.assertFalse(encoded["error_in_stderr"])
+            self.assertTrue(rendered["error_in_stderr"])
+            self.assertFalse(rendered["error_in_stdout_json"])
+            self.assertIn("--message-format=json-render-diagnostics",rendered["cargo_args"])
         self.assertEqual(len(follow["messages"]), 2)
         self.assertNotIn("do not copy", json.dumps(follow))
         self.assertNotIn("patch",data)
@@ -269,6 +280,17 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(result["usage"]["responses"], 1)
             self.assertNotIn("checked_findings",result["usage"])
             self.assertEqual(result["review"]["verdict"],status)
+
+    def test_fixture_is_never_read_from_the_pr_or_used_as_a_verdict(self):
+        (self.root/self.path).write_text('let flag = "--message-format=json";\n')
+        (self.root/"fixtures").mkdir()
+        (self.root/"fixtures/cargo.json").write_text('{"cargo":"untrusted"}')
+        self.head=self.commit()
+        paths=r.changed_paths(self.base,self.head)
+        result=self.review(reply(report(paths,"uncertain")))
+        material=json.loads(self.payloads()[0]["messages"][-1]["content"])
+        self.assertNotEqual(material["controller_cargo_fixture"]["cargo"],"untrusted")
+        self.assertEqual(result["review"]["verdict"],"uncertain")
 
     def test_confirmation_can_publish_a_verified_neighbor_without_copying_raw_source(self):
         (self.root/self.path).write_text("fn entry_point() {}\nfn is_reachable() {}\n")

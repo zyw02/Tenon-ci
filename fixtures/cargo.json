@@ -1,0 +1,88 @@
+{
+  "cargo": "1.98.1",
+  "target": "x86_64-unknown-linux-gnu",
+  "manifest_crate_type": "unspecified",
+  "project": "isolated 2024 edition library, no dependencies",
+  "observations": [
+    {
+      "source": "success",
+      "cargo_args": [
+        "rustc",
+        "--offline",
+        "--lib",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--message-format=json-render-diagnostics",
+        "--",
+        "-C",
+        "panic=unwind"
+      ],
+      "crate_types": [
+        "lib"
+      ],
+      "file_extensions": [
+        ".rlib",
+        ".rmeta"
+      ]
+    },
+    {
+      "source": "success",
+      "cargo_args": [
+        "rustc",
+        "--offline",
+        "--lib",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--crate-type=dylib",
+        "--message-format=json-render-diagnostics",
+        "--",
+        "-C",
+        "panic=unwind"
+      ],
+      "crate_types": [
+        "dylib"
+      ],
+      "file_extensions": [
+        ".so"
+      ]
+    },
+    {
+      "source": "compile_error!",
+      "cargo_args": [
+        "rustc",
+        "--offline",
+        "--lib",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--crate-type=dylib",
+        "--message-format=json",
+        "--",
+        "-C",
+        "panic=unwind"
+      ],
+      "error_in_stdout_json": true,
+      "error_in_stderr": false
+    },
+    {
+      "source": "compile_error!",
+      "cargo_args": [
+        "rustc",
+        "--offline",
+        "--lib",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--crate-type=dylib",
+        "--message-format=json-render-diagnostics",
+        "--",
+        "-C",
+        "panic=unwind"
+      ],
+      "error_in_stdout_json": false,
+      "error_in_stderr": true
+    }
+  ]
+}
