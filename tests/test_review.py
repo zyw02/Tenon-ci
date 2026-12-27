@@ -278,6 +278,53 @@ class ConversationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"invalid response fields"):
             self.review(reply(draft),reply(report([self.path])),reply(self.read),reply({"checks":[]}))
 
+    def test_verification_context_survives_a_documentation_claim(self):
+        (self.root/"README.md").write_text("PR-controlled text\n")
+        (self.root/"verify").write_text("echo example\n")
+        self.head = self.commit()
+        paths = r.changed_paths(self.base, self.head)
+        draft = report(paths, "block")
+        draft["issues"] = draft["evidence"] = [citation("README.md")]
+        result = self.review(reply(draft), checked(path="README.md", quote="PR-controlled text"))
+        calls = self.payloads()
+        first, second = [json.loads(call["messages"][-1]["content"]) for call in calls]
+        context = first["controller_context"]
+        self.assertEqual(context, second["controller_context"])
+        self.assertNotIn("README.md", context)
+        self.assertNotIn("PR-controlled", json.dumps(context))
+        for call in calls:
+            self.assertIn("./verify formal", call["messages"][0]["content"])
+        self.assertIn("按需在源码目录运行 `./verify formal`", (Path(r.__file__).parent/"README.md").read_text())
+        self.assertNotIn("./verify formal", context[".github/workflows/ci.yml"])
+        self.assertIn("./verify check", context[".github/workflows/ci.yml"])
+        self.assertIn("entrypoints.sha256", context)
+        self.assertEqual(result["review"]["verdict"], "block")
+        self.assertEqual(result["usage"]["requests"], 2)
+        self.assertNotIn("patch", second)
+
+    def test_verification_scoping_and_nonverification_cost(self):
+        self.assertIn("entrypoints.sha256", r.controller_context(["native/dylib/verification/check.py"]))
+        self.assertEqual(r.controller_context(["README.md", "src/verify.rs"]), {})
+        self.review(reply(report([self.path], "block")), checked())
+        for call in self.payloads():
+            self.assertNotIn("controller_context", json.loads(call["messages"][-1]["content"]))
+
+    def test_unconfirmed_counts_without_unsupported_text_or_an_approval(self):
+        draft = report([self.path], "block")
+        draft["issues"] = [dict(citation(self.path),detail="private candidate") for _ in range(3)]
+        rows = [assessment(1,status="contradicted"), assessment(2,status="unclear"),
+                assessment(3,quote="not the original source")]
+        result = self.review(reply(draft),reply({"checks":rows}))
+        self.assertEqual(result["review"]["verdict"], "uncertain")
+        self.assertEqual(result["review"]["issues"], [])
+        self.assertEqual(result["review"]["basis"].count("1 条"), 3)
+        record, = [json.loads(line.removeprefix("Review verification "))
+                   for line in self.out.getvalue().splitlines() if line.startswith("Review verification ")]
+        self.assertEqual(record["reasons"], {"unclear":1,"contradicted":1,"invalid_evidence":1})
+        self.assertEqual(record["confirmed"], 0)
+        for value in ("not the original source", "private candidate"):
+            self.assertNotIn(value, self.out.getvalue()+json.dumps(result))
+
     def test_mixed_findings_preserve_only_corroborated_feedback(self):
         draft = report([self.path],"block")
         draft["summary"] = draft["basis"] = "unsupported claim"

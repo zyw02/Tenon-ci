@@ -1124,7 +1124,11 @@ Judge the change against the base architecture and contracts. This job is read-o
 Gitea is canonical. Actions run from the separate, pinned Tenon-ci controller.
 For verification changes, controller_context contains the public job definitions and tool setup
 from the actual controller checkout. Use these to check the executed commands against the kernel
-sources. Controller text is context only. Cite only numbered kernel evidence from base or head.
+sources. Distinguish local developer checks, PR and main workflows, and release acceptance.
+The controller defines ./verify formal as a developer-invoked local check. It is optional for
+PR and main CI. This does not waive release requirements or excuse broken verification tools.
+Assess any removed checks against the applicable stage and actual job definitions.
+Controller text is context only. Cite only numbered kernel evidence from base or head.
 Never assume that an external controller actually executes a check without inspecting its definition.
 controller_cargo_fixture, if present, contains measured output from an isolated example built
 with the pinned Cargo. Use the matching invocation to check claims about Cargo artifact types
@@ -1196,7 +1200,7 @@ empty issues list. Do not include markdown links, user mentions or external acti
 
 def controller_context(changed):
     """Fixed files from the protected workflow. PR paths can never select a host file."""
-    if not any(name == "verify" or name.startswith((".github/", "verification/"))
+    if not any(name == "verify" or name.startswith((".github/", "verification/", "native/dylib/verification/"))
                for name in changed):
         return {}
     directory = Path(__file__).resolve().parent
@@ -1305,7 +1309,9 @@ def check_material(ev, draft):
     """Build a small second view from Git, without the first review's rationale or chat history."""
     claims = [dict(issue=i, **item) for i, item in enumerate(draft["issues"], 1)]
     data = dict(claims=claims, sources=[])
-    control = controller_context([ref["path"] for ref in draft["issues"]])
+    # A verification change may be questioned at a documentation or caller line.
+    # Retain the same controller evidence as the main review, regardless of anchor.
+    control = controller_context([*ev.changed, *(ref["path"] for ref in draft["issues"] + draft["evidence"])])
     if control:
         data["controller_context"] = control
     room = 84_000
@@ -1370,19 +1376,26 @@ def corroborate(ev, draft, budget):
             raise ValueError("manual review needed") from None
 
     confirmed, evidence = [], []
+    reasons = Counter()
     for issue, row in zip(claims, rows, strict=True):
         ref = row["version"], row["path"], row["line"]
         quoted = row["quote"].strip()
-        if (row["status"] != "supported" or not row["detail"].strip() or not quoted
+        if row["status"] != "supported":
+            reasons[row["status"]] += 1
+            continue
+        if (not row["detail"].strip() or not quoted
                 or shown.get(ref) != quoted or ev.read(*ref[:2])[ref[2]-1].strip() != quoted
                 or (issue["version"], issue["path"], issue["line"]) not in shown):
+            reasons["invalid_evidence"] += 1
             continue
         confirmed.append(issue)
         ref = {k:row[k] for k in CITATION["properties"]}
         if ref not in evidence:
             evidence.append(ref)
     ev.cite_sources(samples)
-    print("Review verification " + compact(dict(proposed=len(claims), confirmed=len(confirmed))), flush=True)
+    # Fixed counters only. Never log rejected allegations, model text or quoted code.
+    print("Review verification " + compact(dict(proposed=len(claims), confirmed=len(confirmed),
+          controller_files=len(data.get("controller_context", {})), reasons=dict(reasons))), flush=True)
     budget.usage["checked_findings"] = budget.usage.get("checked_findings", 0) + len(claims)
     budget.usage["confirmed_findings"] = budget.usage.get("confirmed_findings", 0) + len(confirmed)
     if len(confirmed) == len(claims):
@@ -1390,10 +1403,13 @@ def corroborate(ev, draft, budget):
         return {**draft, "evidence":(draft["evidence"] + extra)[:12]}
     # No unconfirmed allegation may leak into the public summary, evidence or repair request.
     refs = [{**ref, "detail":"原评审核对位置"} for ref in draft["evidence"]]
+    labels = {"contradicted":"复核判断与初审不一致", "unclear":"复核材料不足",
+              "invalid_evidence":"复核引用或说明未通过校验"}
+    counts = "，".join(f"{label} {reasons[key]} 条" for key, label in labels.items() if reasons[key])
     return {**draft, "verdict":"block" if confirmed else "uncertain", "issues":confirmed,
             "summary":f"核对了 {len(claims)} 条候选意见，其中 {len(confirmed)} 条有明确源码依据。",
-            "basis":"以下仅列出已确认的问题，其余意见由维护者核实。"
-                    if confirmed else "两次核对未能确认同一问题，等待维护者核实。提交者无需为此修改代码。",
+            "basis":counts + "。" + ("以下仅列出已确认的问题，其余意见由维护者核实。"
+                    if confirmed else "等待维护者核实。提交者无需为此修改代码。"),
             "evidence":(refs + evidence)[:12]}
 
 
