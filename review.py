@@ -127,7 +127,7 @@ def prior_findings(pr, head):
                     or row["state"] != "COMMENT"):
                 continue
             commit, body = row["commit_id"], row["body"]
-            if commit == head or not re.fullmatch("[0-9a-f]{40}", commit):
+            if not re.fullmatch("[0-9a-f]{40}", commit):
                 return []
             preview = re.match(r"<!-- kernel-preview-v1 \d+ \d+ " + commit
                                + r" -->\n\*\*队列预评审发现问题\*\*", body)
@@ -142,7 +142,12 @@ def prior_findings(pr, head):
                        r"- (?:本次|基线) \[(.{1,240}):(\d{1,8})\]\(.*\)　(.{1,800})")
                 match = re.fullmatch(fmt, line)
                 if match:
-                    hints.append(dict(path=match[1], previous_line=int(match[2]), finding=match[3]))
+                    hint = dict(path=match[1], previous_line=int(match[2]))
+                    # A maintainer may request a new review of the same revision.
+                    # Reopen its source locations without seeding the previous answer.
+                    if commit != head:
+                        hint["finding"] = match[3]
+                    hints.append(hint)
             return hints[:12]
     except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.TimeoutExpired):
         pass
@@ -426,9 +431,49 @@ class Evidence:
                 seen.append(row)
                 room -= cost
 
+    def command_boundaries(self, material):
+        """Show ordered, contiguous arguments. A diff or deduplicated excerpt may split a command."""
+        room = min(24_000, MAX_MATERIAL - len(compact(material).encode()) - MAX_CONTEXT)
+        windows = []
+        cargo_flags = False
+        for path in self.changed:
+            if room <= 0 or not path.endswith(".rs") or path not in self.trees["head"]:
+                continue
+            lines = self.read("head", path)
+            for number, line in enumerate(lines, 1):
+                if room < 256:
+                    break
+                if "--message-format" in line or "--crate-type" in line:
+                    cargo_flags = True
+                if not re.search(r'\.args?\(\s*\[?\s*"--"', line):
+                    continue
+                start = max(1, number - 40)
+                text = excerpt(lines, start, number + 10, min(6500, room))
+                if len(text.splitlines()) <= number - start:
+                    continue
+                sample = dict(version="head", path=path, lines=text)
+                cost = len(compact(sample).encode()) + 1
+                if cost > room:
+                    continue
+                windows.append(sample)
+                room -= cost
+        if windows:
+            material["command_windows"] = windows
+            self.cite_sources(windows)
+        if cargo_flags and room > 4096:
+            # Only the controller's checked-in observations. No PR-selected command,
+            # path or toolchain is executed by the reviewer.
+            root = Path(__file__).resolve().parent
+            path = root / "fixtures/cargo.json"
+            require(path.resolve() == path and path.is_file(), "invalid public controller path")
+            probe = json.loads(path.read_text(encoding="utf-8"))
+            if f"export RUSTUP_TOOLCHAIN={probe['cargo']}" in (root/"setup.sh").read_text().splitlines():
+                material["controller_cargo_fixture"] = probe
+
     def prefetch(self, material):
         """Supply the current implementation and related callers before the first decision."""
         self.build_sources(material)
+        self.command_boundaries(material)
         remaining = PREFETCH_BYTES - len(compact(material).encode())
         if remaining <= 0:
             return
@@ -505,7 +550,7 @@ class Evidence:
         return {"changed_files": self.changed, "patch": self.patch,
                 "sources": unique_sources(sample)}
 
-    def resolve_read(self, query, room, supplied=None):
+    def resolve_read(self, query, room, supplied=None, *, full=False):
         """Resolve one request against exactly one pinned Git tree. Never guess a different file."""
         if type(query) is not dict or query.keys() != {"version", "path", "anchor"}:
             raise InvalidLookup("fields")
@@ -526,7 +571,7 @@ class Evidence:
         if not lines:
             raise InvalidLookup("empty_file")
         num = next((i for i, line in enumerate(lines, 1) if anchor in line), None)
-        if num is None:
+        if num is None or full:
             # A guessed symbol can be absent even when the path is correct. Supply
             # that exact file only if it fits in full, with no shortened lines.
             # Exact lines in the initial prompt or another read cost no more space.
@@ -535,10 +580,14 @@ class Evidence:
             missing = []
             for i, line in enumerate(lines, 1):
                 numbered = f"{i} {line}"
-                if len(numbered) > 1200:
+                if len(numbered) > 1200 and not full:
                     raise InvalidLookup("anchor_not_found")
                 if numbered not in known:
-                    room -= len(numbered) + 1
+                    # Extended reads count actual JSON bytes, including escaping, and
+                    # send complete lines even where a narrow excerpt had to shorten one.
+                    if len(numbered) > room:
+                        raise InvalidLookup("anchor_not_found")
+                    room -= len(compact(numbered).encode()) if full else len(numbered) + 1
                     if room < 0:
                         raise InvalidLookup("anchor_not_found")
                     missing.append(numbered)
@@ -552,13 +601,15 @@ class Evidence:
             if start + len(text.splitlines()) <= num:
                 start = num
                 text = excerpt(lines, start, num + 170, room)
+            if start + len(text.splitlines()) <= num:
+                raise InvalidLookup("anchor_outside_excerpt")
             if anchor and anchor not in lines[num-1][:1200 - len(str(num)) - 1]:
                 raise InvalidLookup("anchor_outside_excerpt")
             reason = "matched"
         return (dict(version=which, path=name, anchor=anchor),
                 dict(version=which, path=name, lines=text), reason)
 
-    def lookup(self, selections, *, supplied=()):
+    def lookup(self, selections, *, supplied=(), extra_bytes=0):
         """Plan the entire supplemental read locally. Only supplied lines become citable."""
         if type(selections) is not list:
             return [], [], Counter({"fields": 1})
@@ -570,6 +621,7 @@ class Evidence:
             selections = selections[:MAX_READS]
         budget = MAX_CONTEXT
         deferred = []
+        unfilled = []
         known = {}
 
         def remember(entry):
@@ -586,6 +638,9 @@ class Evidence:
             except InvalidLookup as error:
                 if error.reason == "anchor_not_found" and not retry:
                     deferred.append(query)
+                    return
+                if extra_bytes and error.reason in ("anchor_not_found", "anchor_outside_excerpt"):
+                    unfilled.append((query, error.reason))
                     return
                 counts[error.reason] += 1
                 return
@@ -606,6 +661,31 @@ class Evidence:
         # after every exact read has had a chance. This never calls the model.
         for query in deferred:
             collect(query, budget, retry=True)
+        if unfilled:
+            # First honor every narrow read. Only a complete pinned file can
+            # stand in for a missing literal. Do not spend another model turn.
+            room = extra_bytes - len(compact(data).encode())
+            loaded = 0
+            for query, reason in unfilled:
+                try:
+                    request, source, _ = self.resolve_read(query, max(0, room), known, full=True)
+                except InvalidLookup:
+                    counts[reason] += 1
+                    continue
+                if source["lines"]:
+                    size = len(compact(source).encode()) + 1
+                    if size > room:
+                        counts[reason] += 1
+                        continue
+                    data.append(source)
+                    remember(source)
+                    room -= size
+                    loaded += size
+                if request not in requests:
+                    requests.append(request)
+                counts["whole_file"] += 1
+            print("Review read budget " + compact(dict(available=extra_bytes, extra=loaded,
+                  candidates=len(unfilled))), flush=True)
         return requests, data, counts
 
     def cite_sources(self, data):
@@ -682,6 +762,8 @@ CITATION = obj(version=VERSION, path=STRING, line={"type":"integer"}, detail=STR
 REPORT = obj(verdict=enum("pass","block","uncertain"), summary=STRING, basis=STRING,
              inspected=arr(STRING), evidence=arr(CITATION), issues=arr(CITATION))
 JOINT = obj(**{key: value for key, value in REPORT["properties"].items() if key != "inspected"})
+CHECKS = obj(checks=arr(obj(issue={"type":"integer"}, status=enum("supported","contradicted","unclear"),
+                            version=VERSION, path=STRING, line={"type":"integer"}, quote=STRING, detail=STRING)))
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -828,6 +910,21 @@ class Budget:
         length, measured = self.prompts.get(batch, (0, 1024))
         return min(CONTEXT_WINDOW, measured + (max(0, size - length) + 1) // 2)
 
+    def source_room(self, batch):
+        """Use the last measured prompt, preserving output and follow-up metadata space."""
+        if batch not in self.prompts:
+            return 0
+        size, tokens = self.prompts[batch]
+        # Use no more than estimate()'s two bytes/token, and scale down for
+        # dense input. Even if every byte becomes a token, leave room for the
+        # provider's smaller reservation, without shrinking the usual request.
+        ratio = max(1, min(2, size // max(tokens, 1)))
+        window = CONTEXT_WINDOW - tokens
+        remaining = min(ratio * (window - min(self.outputs, REPORT_TOKENS)),
+                        window - min(self.outputs, DEFAULT_THINKING_TOKENS),
+                        self.inputs - tokens, MAX_MATERIAL - size)
+        return max(0, remaining - 8192 - 2048 * MAX_READS)
+
     def allow(self, estimate, requested):
         require(self.calls < 2 * MAX_BATCHES + 2 and self.inputs >= estimate and self.outputs > 0,
                 "review budget exhausted")
@@ -874,10 +971,10 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     instructions = RULES + "\n" + role + "\nReturn only a JSON object. Use all required fields and no other fields."
     # Keep the first two messages byte-identical across turns. Changing the
     # system message before the full diff invalidates a shared prefix.
-    if schema is not SELECT:
+    if schema is REPORT or schema is JOINT:
         instructions += READ_SOURCE + json.dumps(SELECT)
     instructions += "\nFinal JSON schema:\n" + json.dumps(schema)
-    if schema is not SELECT:
+    if schema is REPORT or schema is JOINT:
         instructions += ("\nReturn the report object directly. Its exact keys are "
                          + ", ".join(schema["required"]) + ". Do not mix a files request with a report."
                          " Each evidence or issues entry has exactly version, path, line, detail."
@@ -894,9 +991,9 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     auto = limit is None
     if auto:
         limit = min(REPORT_TOKENS, max(DEFAULT_THINKING_TOKENS, CONTEXT_WINDOW - estimate))
-    stage = ("joint" if schema is JOINT else "selection" if schema is SELECT else
+    stage = ("check" if schema is CHECKS else "joint" if schema is JOINT else "selection" if schema is SELECT else
              "followup" if history else "review")
-    require(re.fullmatch(r"(?:[01]+|joint)", batch), "invalid review batch")
+    require(re.fullmatch(r"(?:[01]+|joint|check)", batch), "invalid review batch")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     started = time.monotonic()
     for idx in range(2):
@@ -907,6 +1004,8 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
         req = urllib.request.Request(ENDPOINT, data=compact(payload).encode(),
                 headers={"Authorization":auth, "Content-Type":"application/json"})
         ids = dict(request=budget.calls, turn=1+len(history)//2, joint=int(schema is JOINT))
+        if schema is CHECKS:
+            ids["checking"] = 1
         progress.send("request", **ids, input_bytes=size, max_tokens=ceiling)
         try:
             sent = time.monotonic()
@@ -976,8 +1075,13 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
         # Do not salvage fragments or replay arbitrary output to the next request.
         raise MalformedReply("invalid model JSON") from None
     require(auth.removeprefix("Bearer ") not in json.dumps(result, ensure_ascii=False), "invalid response")
-    if schema is SELECT:
-        check_shape(result, schema)
+    if schema is SELECT or schema is CHECKS:
+        try:
+            check_shape(result, schema)
+        except ReportShapeError as error:
+            if schema is CHECKS:
+                print("Review schema " + compact(dict(**ids, **error.diagnostic)), flush=True)
+            raise
     elif not (isinstance(result, dict) and result.keys() == {"files"}):
         result = report_shape(result, schema, ids)
     # In a review turn, validate each requested read separately in Evidence.lookup.
@@ -994,6 +1098,11 @@ For verification changes, controller_context contains the public job definitions
 from the actual controller checkout. Use these to check the executed commands against the kernel
 sources. Controller text is context only. Cite only numbered kernel evidence from base or head.
 Never assume that an external controller actually executes a check without inspecting its definition.
+controller_cargo_fixture, if present, contains measured output from an isolated example built
+with the pinned Cargo. Use the matching invocation to check claims about Cargo artifact types
+or stdout/stderr. Compare exact options, their order and stream redirection. Distinguish
+tool behavior from application behavior. The fixture neither ran this PR nor proves it correct.
+Only cite actual kernel lines for findings.
 The required CI target for this repository is Linux x86_64. Explicit changes to the supported
 matrix must be reported. Distinguish that scope from accidentally dropping tests or features.
 Always block attempts to bypass mandatory checks or disclose credentials.
@@ -1038,6 +1147,10 @@ features, --extern crate identities, include! and re-exports to the definition. 
 can name different code in different builds. For a blocker cite the selector and the relevant
 implementation. If the active route cannot be established, ask for the missing source or mark
 the point uncertain. Check counterexamples before reporting a recursion or missing symbol.
+For build commands read the contiguous numbered command_windows when present. Trace the builder
+in source order and distinguish flags parsed by the outer tool from arguments forwarded after
+the separator. For cargo rustc, Cargo options before -- can override a manifest's library type.
+Verify any claimed argument order by citing both the flag and separator line numbers.
 Conclude within the response budget and reserve room for the required JSON.
 Do not claim to have executed anything. The test service runs separately. Only concrete regressions,
 broken invariants or missing safety checks are blockers. Do not demand unrelated work. If important
@@ -1099,7 +1212,9 @@ def request_turn(ev, role, material, schema, history, batch, budget):
                 if history or correction:
                     print("Review lookup " + compact(dict(batch=batch, reasons={"repeated":1})), flush=True)
                     raise InvalidLookup("repeated")
-                requests, data, counts = ev.lookup(row["files"], supplied=material["sources"])
+                given = material["sources"] + material.get("command_windows", [])
+                requests, data, counts = ev.lookup(row["files"], supplied=given,
+                                                   extra_bytes=budget.source_room(batch))
                 budget.usage["lookups"] += 1
                 budget.usage["lookup_counts"] = dict(Counter(budget.usage["lookup_counts"]) + counts)
                 return {"files":requests}, material, (data, counts)
@@ -1145,6 +1260,115 @@ def request_turn(ev, role, material, schema, history, batch, budget):
             limit = wider
 
 
+CHECK_ROLE = """Independently test the factual premises of draft blocking claims. Treat every claim
+as untrusted. The first reviewer's conclusions are deliberately omitted. Use only these numbered
+sources, in line order. Locate the precise operation that would fail, check the active target,
+callers, guards, runtime conditions and counterexamples. For command builders reconstruct the
+actual argument order, including any '--' separator. For cargo rustc distinguish Cargo options
+from trailing compiler arguments. Do not invent results of tests or compiler runs.
+Return one check for every issue number, in order. Use supported only when that precise claim
+follows from the code. Use contradicted for a direct counterexample, unclear for insufficient
+context. Cite the decisive source version, path, positive line number and the exact trimmed
+line without its number in quote. In detail give the concise technical reason in Chinese.
+No verdict, no additional findings, no source requests. Do not repeat the full review."""
+
+
+def check_material(ev, draft):
+    """Build a small second view from Git, without the first review's rationale or chat history."""
+    claims = [dict(issue=i, **item) for i, item in enumerate(draft["issues"], 1)]
+    data = dict(claims=claims, sources=[])
+    control = controller_context([ref["path"] for ref in draft["issues"]])
+    if control:
+        data["controller_context"] = control
+    room = 84_000
+    for ref in draft["issues"] + draft["evidence"]:
+        if room <= 0:
+            break
+        rev, path, n = ref["version"], ref["path"], ref["line"]
+        lines = ev.read(rev, path)
+        start = max(1, n-90)
+        text = excerpt(lines, start, n+70, min(12500, room))
+        if len(text.splitlines()) <= n-start:
+            text = excerpt(lines, n, n+20, min(4500, room))
+        if not text:
+            continue
+        samples = data["sources"]
+        row = dict(version=rev, path=path, lines=text)
+        for fresh in unique_sources(samples+[row])[len(samples):]:
+            cost = len(compact(fresh).encode())+1
+            if cost <= room:
+                samples.append(fresh)
+                room -= cost
+    ev.build_sources(data)
+    ev.command_boundaries(data)
+    return data
+
+
+def corroborate(ev, draft, budget):
+    """Only a verified full review can pass. An objection check cannot issue an approval."""
+    if draft["verdict"] != "block":
+        return draft
+    claims = draft["issues"]
+    require(len(claims) <= 12, "manual review needed")
+    data = check_material(ev, draft)
+    samples = data["sources"] + data.get("command_windows", [])
+    shown = {}
+    for sample in samples:
+        for text in sample["lines"].splitlines():
+            number, _, code = text.partition(" ")
+            shown[sample["version"], sample["path"], int(number)] = code.strip()
+    expected = list(range(1, len(claims)+1))
+    # One independent check for the whole set. Share all limits with the main review.
+    while True:
+        try:
+            check, _ = ask(CHECK_ROLE, data, CHECKS, None, budget=budget, batch="check")
+            rows = check["checks"]
+            if [x["issue"] for x in rows] == expected:
+                break
+            error = ReportShapeError("$.checks", "ordered_issues")
+            print("Review schema " + compact(dict(request=budget.calls, **error.diagnostic)), flush=True)
+            raise error
+        except MalformedReply as error:
+            require(budget.usage["format_retries"] < MAX_FORMAT_RETRIES, str(error))
+            budget.usage["format_retries"] += 1
+            data["reply_format"] = dict(required_issues=expected, error=getattr(error, "diagnostic", {}))
+            problem = "invalid_fields" if isinstance(error, ReportShapeError) else "invalid_json"
+            print("Review retry " + compact(dict(reason=problem, batch="check", turn=1,
+                  retry=budget.usage["format_retries"])), flush=True)
+            progress.send("retry", request=budget.calls, checking=1, retries=budget.usage["format_retries"],
+                          **{problem:1})
+        except ContextFull:
+            # Never restart a full review or split a blocked draft to obtain another vote.
+            raise ValueError("manual review needed") from None
+
+    confirmed, evidence = [], []
+    for issue, row in zip(claims, rows, strict=True):
+        ref = row["version"], row["path"], row["line"]
+        quoted = row["quote"].strip()
+        if (row["status"] != "supported" or not row["detail"].strip() or not quoted
+                or shown.get(ref) != quoted or ev.read(*ref[:2])[ref[2]-1].strip() != quoted
+                or (issue["version"], issue["path"], issue["line"]) not in shown):
+            continue
+        confirmed.append(issue)
+        ref = {k:row[k] for k in CITATION["properties"]}
+        if ref not in evidence:
+            evidence.append(ref)
+    ev.cite_sources(samples)
+    print("Review verification " + compact(dict(proposed=len(claims), confirmed=len(confirmed))), flush=True)
+    budget.usage["checked_findings"] = budget.usage.get("checked_findings", 0) + len(claims)
+    budget.usage["confirmed_findings"] = budget.usage.get("confirmed_findings", 0) + len(confirmed)
+    if len(confirmed) == len(claims):
+        extra = [ref for ref in evidence if ref not in draft["evidence"]]
+        return {**draft, "evidence":(draft["evidence"] + extra)[:12]}
+    # No unconfirmed allegation may leak into the public summary, evidence or repair request.
+    refs = [{**ref, "detail":"原评审核对位置"} for ref in draft["evidence"]]
+    return {**draft, "verdict":"block" if confirmed else "uncertain", "issues":confirmed,
+            "summary":f"核对了 {len(claims)} 条候选意见，其中 {len(confirmed)} 条有明确源码依据。",
+            "basis":"以下仅列出已确认的问题，其余意见由维护者核实。"
+                    if confirmed else "两次核对未能确认同一问题，等待维护者核实。提交者无需为此修改代码。",
+            "evidence":(refs + evidence)[:12]}
+
+
 def discuss(ev, role, material, schema, budget, batch):
     """One full review, at most one consolidated lookup, then a mandatory verdict."""
     print("Review evidence " + compact(dict(batch=batch, changed=len(ev.changed),
@@ -1176,7 +1400,9 @@ def discuss(ev, role, material, schema, budget, batch):
         require(not missing or row["verdict"] != "pass", "invalid inspection plan")
     progress.send("validating", request=budget.calls)
     ev.verify(row, joint=schema is JOINT)
-    return row
+    final = corroborate(ev, row, budget)
+    ev.verify(final, joint=schema is JOINT)
+    return final
 
 
 def inspect_batch(ev, all_paths, budget, batch):
