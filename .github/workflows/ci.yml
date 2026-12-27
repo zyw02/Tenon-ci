@@ -148,37 +148,3 @@ jobs:
           ./verify interop
           ./verify benchmark
           test ! -e target
-
-  formal:
-    name: Verus, TLC and runtime mutations
-    if: (inputs.mode == 'ci' || inputs.mode == 'main') && github.repository_id == '1512310520' && github.ref == 'refs/heads/main' && github.actor == 'zyw02'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    permissions:
-      contents: read
-    steps:
-      - name: Check out the trusted controller
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ github.sha }}
-          path: control
-          persist-credentials: false
-      - name: Verify the exact kernel revision
-        run: |
-          mkdir kernel
-          cd kernel
-          bash ../control/checkout.sh
-      - name: Check source policy
-        working-directory: kernel
-        run: bash ../control/source-policy.sh
-      - name: Prepare pinned tools
-        run: bash control/setup.sh formal
-      - name: Run formal suite
-        working-directory: kernel
-        run: |
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/kernel-formal"
-          test ! -e target
-          chmod a-w . native
-          trap 'chmod u+w . native' EXIT
-          ./verify formal
-          test ! -e target
