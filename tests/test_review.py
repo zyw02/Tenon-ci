@@ -209,6 +209,101 @@ class ConversationTests(unittest.TestCase):
         self.assertIn('"repeated":1', self.out.getvalue())
         self.assertEqual([m["turn"] for m in self.metrics()], [1, 2])
 
+    def test_second_turn_wrong_fields_only_correct_the_report(self):
+        decision = report([self.path], "block")
+        decision["evidence"].append(citation("caller.rs"))
+        wrong = report([self.path], "block")
+        wrong["issues"] = [citation(self.path)]
+        del wrong["issues"][0]["detail"]
+        wrong["issues"][0]["private-field-name"] = "private-field-value"
+        result = self.review(reply(self.read), reply(wrong), reply(decision))
+        self.assertEqual(result["review"], decision)
+        self.assertEqual(result["usage"]["format_retries"], 1)
+        self.assertEqual(result["usage"]["lookups"], 1)
+        self.assertEqual([m["turn"] for m in self.metrics()], [1,2,2])
+        _, original, retry = self.payloads()
+        self.assertEqual(original["messages"][:-1], retry["messages"][:-1])
+        fixed = json.loads(retry["messages"][-1]["content"])
+        note = fixed.pop("reply_format")
+        self.assertEqual(fixed, json.loads(original["messages"][-1]["content"]))
+        self.assertEqual(note["error"], dict(path="$.issues[0]", expected="exact_keys",
+                                             missing=["detail"], extra=1))
+        self.assertEqual(note["permitted_verdicts"], ["block"])
+        self.assertIn('"reason":"invalid_fields"', self.out.getvalue())
+        for private in ("private-field-name", "private-field-value", HIDDEN, SENTINEL):
+            self.assertNotIn(private, json.dumps(self.payloads()) + self.out.getvalue())
+
+    def test_wrapped_report_and_severity_use_no_extra_request(self):
+        decision = report([self.path], "block")
+        decision["issues"] = [{**citation(self.path), "severity":"P1"}]
+        info = self.review(reply(self.read), reply({"review":decision}))
+        self.assertEqual(self.open.call_count, 2)
+        self.assertEqual(info["review"]["verdict"], "block")
+        self.assertEqual(info["review"]["issues"], [{**citation(self.path),"detail":"P1 source"}])
+        self.assertEqual(info["usage"]["format_retries"], 0)
+        self.assertIn("Review normalized", self.out.getvalue())
+
+    def test_bad_report_cannot_buy_a_pass_or_another_lookup(self):
+        valid = report([self.path])
+        for verdict in ("uncertain","block"):
+            wrong = report([self.path], verdict)
+            del wrong["basis"]
+            with self.assertRaisesRegex(ValueError, "conflicting verdict"):
+                self.review(reply(wrong), raw_reply("bad json"), reply(valid))
+        with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
+            self.review(reply({**valid, "unknown":True}), reply(self.read))
+        with self.assertRaisesRegex(ValueError, "conflicting verdict"):
+            self.review(reply({**valid, "issues":[{"bad":1}]}), reply(valid))
+        with self.assertRaisesRegex(ValueError, "conflicting verdict"):
+            self.review(reply({**valid, "verdict":"reject"}), reply(valid))
+
+    def test_overflow_during_field_correction_cannot_restart_with_a_clean_verdict(self):
+        wrong = report([self.path], "block")
+        del wrong["basis"]
+        body=io.BytesIO(b'{"error":{"code":"context_length_exceeded"}}')
+        with self.assertRaisesRegex(ValueError, "invalid response fields"):
+            self.review(reply(wrong), urllib.error.HTTPError("local",400,"",{},body),
+                        urllib.error.HTTPError("local",400,"",{},
+                            io.BytesIO(b'{"error":{"code":"context_length_exceeded"}}')))
+        self.assertEqual(self.open.call_count,3)
+
+    def test_typed_field_retries_share_the_syntax_and_token_budgets(self):
+        bad = report([self.path])
+        bad["evidence"][0]["line"] = True
+        with self.assertRaisesRegex(ValueError,"invalid response fields"):
+            self.review(raw_reply("bad json"), reply(bad), reply(bad))
+        self.assertEqual(self.open.call_count, 3)
+        self.assertIn("$.evidence[0].line",self.out.getvalue())
+        self.assertIn("positive_integer",self.out.getvalue())
+        with patch.object(r,"MAX_COMPLETION_TOTAL",600), self.assertRaisesRegex(ValueError,"budget"):
+            self.review(reply(bad))
+        self.assertEqual(self.open.call_count, 4)
+
+    def test_schema_repair_never_substitutes_for_evidence_checks(self):
+        valid = report([self.path])
+        wrong = {**valid,"extra":"sensitive"}
+        with self.assertRaisesRegex(ValueError,"incomplete review"):
+            self.review(reply(wrong),reply({**valid,"inspected":[]}))
+        with self.assertRaisesRegex(ValueError,"citation outside"):
+            self.review(reply(wrong),reply({**valid,"evidence":[citation("caller.rs")]}))
+        with self.assertRaisesRegex(ValueError,"invalid inspection plan"):
+            self.review(reply({"files":[{"version":"head","path":"absent","anchor":""}]}),
+                        reply(wrong),reply(valid))
+        with self.assertRaisesRegex(ValueError,"citation outside"):
+            self.review(reply({"report":{**valid,"evidence":[{**citation(self.path),"line":2}]}}))
+        self.assertNotIn("sensitive",self.out.getvalue())
+
+    def test_joint_report_uses_the_same_field_protocol(self):
+        joint = report([self.path])
+        del joint["inspected"]
+        malformed = {**joint,"inspected":[]}
+        self.open.side_effect = [reply(malformed),reply(joint)]
+        with contextlib.redirect_stdout(self.out):
+            answer, _, _ = r.request_turn(None,r.JOINT_JUDGE,{},r.JOINT,[],"joint",r.Budget())
+        self.assertEqual(answer,joint)
+        self.assertEqual([m["stage"] for m in self.metrics()],["joint","joint"])
+        self.assertIn('"extra":1',self.out.getvalue())
+
     def test_invalid_syntax_uses_one_shared_retry_budget_across_turns(self):
         bad = '{"verdict":"pass",'
         with self.assertRaisesRegex(ValueError, "invalid model JSON"):
@@ -325,6 +420,30 @@ class ConversationTests(unittest.TestCase):
                 self.assertEqual(info["usage"]["lookup_counts"], {reason:1})
                 self.assertEqual(json.loads(self.payloads()[-1]["messages"][-1]["content"])["additional_sources"],[])
 
+    def test_whole_file_counts_only_exact_new_lines_of_the_same_file_and_revision(self):
+        ev = r.Evidence(self.base, self.head)
+        lines = ["fn start() {}", "fn middle() {}", "fn end() {}"]
+        ev.files["head","case.rs"] = lines
+        query = dict(version="head",path="case.rs",anchor="unknown_symbol")
+        first = dict(version="head",path="case.rs",lines="1 fn start() {}\n3 fn end() {}")
+        with patch.object(r, "MAX_CONTEXT", len("2 fn middle() {}\n")):
+            _, delta, counts = ev.lookup([query], supplied=[first])
+            self.assertEqual(counts, {"whole_file":1})
+            self.assertEqual(delta, [{**first, "lines":"2 fn middle() {}"}])
+            _, extra, counts = ev.lookup([query], supplied=[first,*delta])
+            self.assertEqual((extra,counts), ([],{"whole_file":1}))
+            for other in ({**first,"version":"base"}, {**first,"path":"other.rs"},
+                          {**first,"lines":"1 wrong\n3 fn end() {}"}):
+                self.assertEqual(ev.lookup([query], supplied=[other])[2], {"anchor_not_found":1})
+
+    def test_identical_reads_never_double_count_the_source_budget(self):
+        ev = r.Evidence(self.base,self.head)
+        query = dict(version="head",path="caller.rs",anchor="missing")
+        _, delta, counts = ev.lookup([*self.read["files"],query])
+        self.assertEqual(counts,{"matched":1,"whole_file":1})
+        self.assertEqual(len(delta),1)
+        self.assertEqual(delta[0]["lines"],"1 fn called_from_app() {}")
+
     def test_unknown_or_repeated_request_never_authorizes_a_pass_or_loops(self):
         bad = {"files": [{"version":"head", "path":"../file", "anchor":""}]}
         for actions in ([bad, report([self.path])], [bad, bad], [self.read, self.read]):
@@ -359,6 +478,41 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(len(extra), 14)
         self.assertTrue(all(f"81 fn check_{i}()" in src["lines"] for i,src in enumerate(extra)))
         self.assertLessEqual(sum(len(x["lines"]) for x in extra), r.MAX_CONTEXT)
+
+    def test_sdk_build_selection_survives_exhausted_optional_prefetch(self):
+        files = {
+            "sdk/src/lib.rs": '#[cfg(plugin_image)]\ninclude!("image.rs");\n'
+                              '#[cfg(not(plugin_image))]\ninclude!("resident.rs");\n',
+            "sdk/src/image.rs":"pub use abi::event;\n",
+            "sdk/src/resident.rs":"pub use plugin_entry::event;\n",
+            "native/dylib/sdk/src/lib.rs":"pub use plugin_macros::image_event as event;\n",
+            "host/src/cli/compiler.rs":"// setup\n"*160 + 'args(["--cfg","plugin_image"]);\n',
+            "sdk/src/author.rs":"pub use sdk::event;\n",
+        }
+        for name, value in files.items():
+            (self.root/name).parent.mkdir(parents=True,exist_ok=True)
+            (self.root/name).write_text(value)
+        self.base = self.commit()
+        path = "sdk/src/author.rs"
+        (self.root/path).write_text("pub use sdk::event as __event;\n")
+        self.head = self.commit()
+        decision = report([path])
+        decision["evidence"].append({**citation("host/src/cli/compiler.rs"),"line":161})
+        with patch.object(r,"PREFETCH_BYTES",0):
+            self.review(reply(decision))
+        payload = self.payloads()[0]["messages"]
+        self.assertIn("--extern",payload[0]["content"])
+        data = json.loads(payload[1]["content"])
+        lines = [(s["path"],line) for s in data["sources"] if s["version"]=="head"
+                 for line in s["lines"].splitlines()]
+        self.assertEqual(len(lines),len(set(lines)))
+        self.assertTrue(files.keys() <= {name for name,_ in lines})
+        self.assertIn(("sdk/src/image.rs","1 pub use abi::event;"),lines)
+        self.assertIn(("sdk/src/resident.rs","1 pub use plugin_entry::event;"),lines)
+        self.assertIn(("host/src/cli/compiler.rs",'161 args(["--cfg","plugin_image"]);'),lines)
+        decision["evidence"][-1]["line"] = 1
+        with patch.object(r,"PREFETCH_BYTES",0), self.assertRaisesRegex(ValueError,"citation outside"):
+            self.review(reply(decision))
 
     def test_initial_evidence_includes_both_touched_implementation_and_unchanged_callers(self):
         path = self.root/self.path

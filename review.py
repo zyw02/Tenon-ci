@@ -382,8 +382,53 @@ class Evidence:
         for _, name, line in sorted(ranked):
             yield name, line
 
+    def build_sources(self, material):
+        """Prioritize compiler selection, module roots and exports, even for large SDK diffs."""
+        if not any(p.startswith(("sdk/src/", "sdk/macros/", "native/dylib/sdk/", "host/src/cli/"))
+                   or p in ("host/Cargo.toml", "sdk/Cargo.toml", "native/dylib/Cargo.toml")
+                   for p in self.changed):
+            return
+        # The normal prefetch cap includes the diff itself. A large patch can exhaust it
+        # before the first unchanged crate root. Keep a separate bounded window for these
+        # routes, within the overall request limit. No version, line number or conclusion
+        # about which backend is used is supplied by the controller.
+        room = min(MAX_CONTEXT, MAX_MATERIAL - len(compact(material).encode()) - MAX_CONTEXT)
+        if room <= 0:
+            return
+        windows = (
+            ("sdk/src/lib.rs", "include!("),
+            ("host/src/cli/compiler.rs", "plugin_image"),
+            ("sdk/src/image.rs", "pub use"),
+            ("sdk/src/resident.rs", "pub use plugin_entry"),
+            ("sdk/src/author.rs", "pub use"),
+            ("native/dylib/sdk/src/lib.rs", "pub use plugin_macros"),
+            ("sdk/macros/src/lib.rs", "entries!("),
+            ("sdk/macros/entry/src/contracts.rs", "impl "),
+            ("host/Cargo.toml", "features"),
+            ("native/dylib/Cargo.toml", "features"),
+            ("native/dylib/sdk/Cargo.toml", "features"),
+            ("sdk/Cargo.toml", "features"),
+        )
+        candidates = []
+        for name, anchor in windows:
+            if name not in self.trees["head"]:
+                continue
+            lines = self.read("head", name)
+            n = next((i for i, line in enumerate(lines, 1) if anchor in line), 1)
+            text = excerpt(lines, max(1, n-80), n+65, 10_000)
+            if text:
+                candidates.append(dict(version="head", path=name, lines=text))
+        seen = material["sources"]
+        for row in unique_sources(seen + candidates)[len(seen):]:
+            cost = len(compact(row).encode()) + 1
+            if cost <= room:
+                self.cite_sources([row])
+                seen.append(row)
+                room -= cost
+
     def prefetch(self, material):
         """Supply the current implementation and related callers before the first decision."""
+        self.build_sources(material)
         remaining = PREFETCH_BYTES - len(compact(material).encode())
         if remaining <= 0:
             return
@@ -460,7 +505,7 @@ class Evidence:
         return {"changed_files": self.changed, "patch": self.patch,
                 "sources": unique_sources(sample)}
 
-    def resolve_read(self, query, room):
+    def resolve_read(self, query, room, supplied=None):
         """Resolve one request against exactly one pinned Git tree. Never guess a different file."""
         if type(query) is not dict or query.keys() != {"version", "path", "anchor"}:
             raise InvalidLookup("fields")
@@ -484,10 +529,20 @@ class Evidence:
         if num is None:
             # A guessed symbol can be absent even when the path is correct. Supply
             # that exact file only if it fits in full, with no shortened lines.
-            text = excerpt(lines, 1, len(lines), room)
-            if (text.count("\n") + 1 != len(lines) or not text
-                    or any(len(f"{i} {line}") > 1200 for i, line in enumerate(lines, 1))):
-                raise InvalidLookup("anchor_not_found")
+            # Exact lines in the initial prompt or another read cost no more space.
+            # A shortened line, another version or a bare range is never proof of coverage.
+            known = (supplied or {}).get((which, name), ())
+            missing = []
+            for i, line in enumerate(lines, 1):
+                numbered = f"{i} {line}"
+                if len(numbered) > 1200:
+                    raise InvalidLookup("anchor_not_found")
+                if numbered not in known:
+                    room -= len(numbered) + 1
+                    if room < 0:
+                        raise InvalidLookup("anchor_not_found")
+                    missing.append(numbered)
+            text = "\n".join(missing)
             reason = "whole_file"
             anchor = ""
         else:
@@ -503,7 +558,7 @@ class Evidence:
         return (dict(version=which, path=name, anchor=anchor),
                 dict(version=which, path=name, lines=text), reason)
 
-    def lookup(self, selections):
+    def lookup(self, selections, *, supplied=()):
         """Plan the entire supplemental read locally. Only supplied lines become citable."""
         if type(selections) is not list:
             return [], [], Counter({"fields": 1})
@@ -515,11 +570,19 @@ class Evidence:
             selections = selections[:MAX_READS]
         budget = MAX_CONTEXT
         deferred = []
+        known = {}
+
+        def remember(entry):
+            key = entry["version"], entry["path"]
+            known.setdefault(key, set()).update(entry["lines"].split("\n"))
+
+        for source in supplied:
+            remember(source)
 
         def collect(query, room, *, retry=False):
             nonlocal budget
             try:
-                request, source, reason = self.resolve_read(query, room)
+                request, source, reason = self.resolve_read(query, room, known)
             except InvalidLookup as error:
                 if error.reason == "anchor_not_found" and not retry:
                     deferred.append(query)
@@ -529,10 +592,13 @@ class Evidence:
             counts[reason] += 1
             if request not in requests:
                 requests.append(request)
-            fresh = unique_sources([*data, source])[len(data):]
+            prior = known.get((source["version"],source["path"]), ())
+            fresh = [line for line in source["lines"].split("\n") if line and line not in prior]
             if fresh:
-                data.extend(fresh)
-                budget -= len(fresh[0]["lines"])
+                source["lines"] = "\n".join(fresh)
+                remember(source)
+                data.append(source)
+                budget -= len(source["lines"])
 
         for i, query in enumerate(selections):
             collect(query, budget // (len(selections)-i))
@@ -629,23 +695,74 @@ def unique_object(pairs):
     return result
 
 
-def check_shape(value, schema):
+class MalformedReply(ValueError):
+    """Only errors inside a complete, authenticated model answer can be retried."""
+
+
+class ReportShapeError(MalformedReply):
+    """Use only schema-defined names and numeric indices in public diagnostics."""
+    def __init__(self, path, expected, missing=(), extra=0):
+        super().__init__("invalid response fields")
+        self.diagnostic = dict(path=path, expected=expected, missing=list(missing), extra=extra)
+        self.floor = "pass"
+
+
+def check_shape(value, schema, path="$"):
     """JSON mode guarantees no field contract. Validate the exact schema sent to the reviewer."""
     kind = schema["type"]
     if kind == "object":
         props = schema["properties"]
-        require(type(value) is dict and value.keys() == props.keys(), "invalid response fields")
+        if type(value) is not dict:
+            raise ReportShapeError(path, kind)
+        if value.keys() != props.keys():
+            raise ReportShapeError(path, "exact_keys", sorted(props.keys() - value.keys()),
+                                   len(value.keys() - props.keys()))
         for name, child in props.items():
-            check_shape(value[name], child)
+            check_shape(value[name], child, path + "." + name)
     elif kind == "array":
-        require(type(value) is list, "invalid array")
-        for child in value:
-            check_shape(child, schema["items"])
+        if type(value) is not list:
+            raise ReportShapeError(path, kind)
+        for index, child in enumerate(value):
+            check_shape(child, schema["items"], f"{path}[{index}]")
     elif kind == "integer":
-        require(type(value) is int and value > 0, "invalid citation line")
-    else:
-        require(kind == "string" and type(value) is str
-                and ("enum" not in schema or value in schema["enum"]), "invalid response value")
+        if type(value) is not int or value <= 0:
+            raise ReportShapeError(path, "positive_integer")
+    elif kind != "string" or type(value) is not str or ("enum" in schema and value not in schema["enum"]):
+        raise ReportShapeError(path, "enum" if "enum" in schema else "string")
+
+
+def report_shape(value, schema, ids):
+    """Accept only lossless wire variants. Never guess a verdict, issue, file or citation."""
+    wrapped = type(value) is dict and len(value) == 1 and next(iter(value)) in ("review", "report")
+    if wrapped:
+        value = next(iter(value.values()))
+    issues = value.get("issues") if type(value) is dict else None
+    folded = 0
+    if type(issues) is list:
+        for i, item in enumerate(issues):
+            if (type(item) is dict and item.keys() == CITATION["properties"].keys() | {"severity"}
+                    and item["severity"] in ("P0", "P1", "P2")
+                    and type(item["detail"]) is str and item["detail"].strip()
+                    and not re.match(r"\s*P[012]\b", item["detail"])):
+                # Severity belongs in the issue text. Preserve the exact detail and severity.
+                issues[i] = {k:v for k,v in item.items() if k != "severity"}
+                issues[i]["detail"] = item["severity"] + " " + item["detail"]
+                folded += 1
+    try:
+        check_shape(value, schema)
+    except ReportShapeError as error:
+        print("Review schema " + compact(dict(**ids, **error.diagnostic)), flush=True)
+        # A verdict without any review content is not a formatting problem.
+        if type(value) is not dict or not any(value.get(k) for k in ("summary", "basis", "evidence", "issues")):
+            raise ValueError("invalid response fields") from None
+        if value.get("verdict") == "block":
+            error.floor = "block"
+        elif issues or value.get("verdict") != "pass":
+            error.floor = "uncertain"
+        raise
+    if wrapped or folded:
+        print("Review normalized " + compact(dict(**ids, wrapped=int(wrapped), severity=folded)), flush=True)
+    return value
 
 
 def auth_header():
@@ -730,10 +847,6 @@ class Truncated(ValueError):
         self.limit, self.prompt = limit, prompt
 
 
-class MalformedReply(ValueError):
-    """The provider envelope was valid, but the model's answer was not JSON."""
-
-
 class InvalidLookup(ValueError):
     """Reasons must be fixed labels. Never include model output or a repository path."""
     def __init__(self, reason):
@@ -764,6 +877,12 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     if schema is not SELECT:
         instructions += READ_SOURCE + json.dumps(SELECT)
     instructions += "\nFinal JSON schema:\n" + json.dumps(schema)
+    if schema is not SELECT:
+        instructions += ("\nReturn the report object directly. Its exact keys are "
+                         + ", ".join(schema["required"]) + ". Do not mix a files request with a report."
+                         " Each evidence or issues entry has exactly version, path, line, detail."
+                         " Put severity (P0/P1/P2) at the start of issue detail, never in another field."
+                         " Use a positive integer for line. Keep empty arrays, including issues when empty.")
     messages = [{"role": "system", "content": instructions}, *history,
                 {"role": "user", "content": compact(material)}]
     size = sum(len(msg["content"].encode()) for msg in messages)
@@ -857,8 +976,10 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
         # Do not salvage fragments or replay arbitrary output to the next request.
         raise MalformedReply("invalid model JSON") from None
     require(auth.removeprefix("Bearer ") not in json.dumps(result, ensure_ascii=False), "invalid response")
-    if schema is SELECT or not (isinstance(result, dict) and result.keys() == {"files"}):
+    if schema is SELECT:
         check_shape(result, schema)
+    elif not (isinstance(result, dict) and result.keys() == {"files"}):
+        result = report_shape(result, schema, ids)
     # In a review turn, validate each requested read separately in Evidence.lookup.
     # The raw selection must never enter a follow-up or a report.
     return result, data["model"]
@@ -912,6 +1033,11 @@ professional Chinese. Verify build failures against the exact command and depend
 Workspace membership is distinct from package selection. A package excluded from workspace
 membership can still be a selectable path dependency. Never infer a build failure from
 workspace exclusion alone.
+For Rust compile failures trace the affected target from its build command through --cfg,
+features, --extern crate identities, include! and re-exports to the definition. The same path
+can name different code in different builds. For a blocker cite the selector and the relevant
+implementation. If the active route cannot be established, ask for the missing source or mark
+the point uncertain. Check counterexamples before reporting a recursion or missing symbol.
 Conclude within the response budget and reserve room for the required JSON.
 Do not claim to have executed anything. The test service runs separately. Only concrete regressions,
 broken invariants or missing safety checks are blockers. Do not demand unrelated work. If important
@@ -964,29 +1090,48 @@ SEVERITY = {"pass": 0, "uncertain": 1, "block": 2}
 def request_turn(ev, role, material, schema, history, batch, budget):
     """Retry only a malformed answer, preserving all validated reads and the same budget."""
     limit = None
+    correction = None
+    floor = "pass"
     while True:
         try:
             row, _ = ask(role, material, schema, limit, history=history, batch=batch, budget=budget)
             if "files" in row:
-                if history:
+                if history or correction:
                     print("Review lookup " + compact(dict(batch=batch, reasons={"repeated":1})), flush=True)
                     raise InvalidLookup("repeated")
-                requests, data, counts = ev.lookup(row["files"])
+                requests, data, counts = ev.lookup(row["files"], supplied=material["sources"])
                 budget.usage["lookups"] += 1
                 budget.usage["lookup_counts"] = dict(Counter(budget.usage["lookup_counts"]) + counts)
                 return {"files":requests}, material, (data, counts)
+            require(SEVERITY[row["verdict"]] >= SEVERITY[floor], "conflicting verdict")
             return row, material, None
         except MalformedReply as error:
             require(budget.usage["format_retries"] < MAX_FORMAT_RETRIES, str(error))
             budget.usage["format_retries"] += 1
             retry = budget.usage["format_retries"]
-            progress.send("retry", request=budget.calls, turn=1+len(history)//2, retries=retry)
-            print("Review retry " + compact(dict(reason="invalid_json", batch=batch,
+            reason = "invalid_fields" if isinstance(error, ReportShapeError) else "invalid_json"
+            progress.send("retry", request=budget.calls, turn=1+len(history)//2, retries=retry, **{reason:1})
+            print("Review retry " + compact(dict(reason=reason, batch=batch,
                   turn=1+len(history)//2, retry=retry)), flush=True)
-            instruction = ("Your last answer was not valid JSON. Answer this turn again using "
-                           "one JSON object only. Keep all findings. Escape quotes and backslashes "
-                           "in strings. No markdown or trailing commas.")
-            material = {**material, "reply_format": {"attempt": retry, "instruction": instruction}}
+            if isinstance(error, ReportShapeError):
+                correction = error.diagnostic
+                floor = max(floor, error.floor, key=SEVERITY.get)
+            if correction:
+                allowed = [v for v in SEVERITY if SEVERITY[v] >= SEVERITY[floor]]
+                feedback = dict(instruction="Correct the report format in this turn. Return the complete "
+                                "final JSON report only. Use the supplied evidence. Do not request files. "
+                                "Retain all findings. Do not weaken the verdict. No extra keys.",
+                                error=correction, permitted_verdicts=allowed)
+            else:
+                feedback = dict(instruction="Your last answer was not valid JSON. Answer this turn again using "
+                                "one JSON object only. Keep all findings. Escape quotes and backslashes "
+                                "in strings. No markdown or trailing commas.")
+            material = {**material, "reply_format": {"attempt": retry, **feedback}}
+        except ContextFull:
+            # Starting a different batch would forget the previous report's verdict.
+            if correction:
+                raise ValueError("invalid response fields") from None
+            raise
         except Truncated as cut:
             # Only widen once when the provider reports more room than we estimated.
             if limit is not None:
@@ -994,7 +1139,7 @@ def request_turn(ev, role, material, schema, history, batch, budget):
             room = REPORT_TOKENS if cut.prompt is None else CONTEXT_WINDOW - cut.prompt - 1024
             wider = min(REPORT_TOKENS, room, budget.outputs)
             if wider <= cut.limit:
-                if cut.prompt is not None and room < cut.limit:
+                if not correction and cut.prompt is not None and room < cut.limit:
                     raise ContextFull("model input exceeds context") from None
                 raise
             limit = wider
@@ -1197,7 +1342,7 @@ if __name__ == "__main__":
             "binary changes require manual review", "review endpoint rejected the request",
             "review account balance insufficient",
             "review account unavailable", "review account check unavailable",
-            "invalid response fields", "missing review credential", "invalid inspection plan",
+            "invalid response fields", "conflicting verdict", "missing review credential", "invalid inspection plan",
             "incomplete patch coverage",
             "source selection token limit reached", "review token limit reached", "unconfirmed thinking mode",
         ) else type(problem).__name__
