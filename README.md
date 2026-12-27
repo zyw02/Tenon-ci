@@ -4,9 +4,11 @@
 
 | 触发方式 | 执行内容 |
 | --- | --- |
-| `ci` | 校验 PR 提交或队列合并树，分别运行 `./verify check`、`./verify interop` 和 `./verify formal`，并检查两插件的千次调用 |
+| `ci` | 校验 PR 提交或队列合并树，分别运行 `./verify check`、`./verify interop`，并检查两插件的千次调用 |
 | `review` | 从公开 Git 对象读取差异、调用关系和测试。不执行 PR 代码，输出绑定提交、基线和本轮请求的评审结果 |
 | `main` | 复核已发布提交，在空白 Cargo 缓存中从同一 [源仓库](https://git.xiling.dev/Tenon/kernel) 按提交号拉取依赖，验证独立使用方 |
+
+形式化验证由开发者按需在源码目录运行 `./verify formal`。工具版本和环境配置见 [开发者验证手册](https://git.xiling.dev/Tenon/kernel/src/branch/main/verification/README.md#环境)。自动 PR 检查和主分支检查均无需运行此项。
 
 ## 机器人如何评审
 
