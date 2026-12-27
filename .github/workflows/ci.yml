@@ -17,9 +17,9 @@ on:
         description: Expected main commit
       mode:
         type: choice
-        options: [ci, review, main, merge, formal]
+        options: [ci, review, main]
         required: true
-        description: PR verification, read-only review, published main or independent acceptance
+        description: PR verification, read-only review or published main
       plan:
         type: string
         required: false
@@ -32,12 +32,6 @@ on:
         type: string
         required: true
         description: Correlation identifier issued by the local relay
-
-# Only obsolete CI runs for this PR are superseded. Keep reviews, published
-# revisions and explicit acceptance runs independent of that group.
-concurrency:
-  group: ${{ inputs.mode == 'ci' && format('kernel-ci-{0}-{1}', github.actor, inputs.pr) || github.run_id }}
-  cancel-in-progress: ${{ inputs.mode == 'ci' }}
 
 permissions: {}
 env:
@@ -154,65 +148,3 @@ jobs:
           ./verify interop
           ./verify benchmark
           test ! -e target
-
-  # Developer-requested runs only. Ordinary CI and main do not provision
-  # proof tools or wait for a contract result.
-  contracts:
-    name: Requested contract verification
-    if: >-
-      (inputs.mode == 'merge' || inputs.mode == 'formal')
-      && github.repository_id == '1512310520' && github.ref == 'refs/heads/main' && github.actor == 'zyw02'
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.mode == 'merge' && 300 || 120 }}
-    permissions:
-      contents: read
-    env:
-      SUITE: ${{ inputs.mode }}
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ github.sha }}
-          path: control
-          persist-credentials: false
-      - name: Verify the same PR, queue or published revision
-        run: |
-          mkdir kernel
-          cd kernel
-          if [[ $SUITE == merge ]]; then
-              [[ $PR != 0 ]]
-              export MODE=ci
-          elif [[ $SUITE == formal ]]; then
-              if [[ $PR == 0 ]]; then export MODE=main; else export MODE=ci; fi
-          else
-              exit 2
-          fi
-          bash ../control/checkout.sh
-      - id: policy
-        name: Check the complete approved entry point set
-        working-directory: kernel
-        run: bash ../control/source-policy.sh
-      - name: Require a source revision with contract checks
-        if: steps.policy.outputs.contracts != 'true'
-        run: |
-          echo "The requested verification is unavailable on this source revision." >&2
-          exit 1
-      - name: Prepare the pinned proof tools
-        run: bash control/setup.sh "$SUITE"
-      - id: run_contracts
-        name: Run contract checks
-        working-directory: kernel
-        run: |
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/contract-target"
-          if [[ $SUITE == formal ]]; then
-              ./verify formal
-          else
-              ./verify merge --base "$BASE" --plan
-              ./verify merge --base "$BASE"
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: "!cancelled() && (steps.run_contracts.outcome == 'success' || steps.run_contracts.outcome == 'failure')"
-        with:
-          name: contracts-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/contract-target/verify-build/reports
-          if-no-files-found: error
-          retention-days: 14
