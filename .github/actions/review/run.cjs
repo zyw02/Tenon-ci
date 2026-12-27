@@ -10,7 +10,7 @@ const {promisify} = require('node:util')
 
 const phases = new Set(('account preparing request waiting buffered thinking writing received response ' +
   'http lookup retry validating verified failed').split(' '))
-const keys = new Set(('request turn joint changed examined requests input_bytes max_tokens chunks ' +
+const keys = new Set(('request turn joint checking changed examined requests input_bytes max_tokens chunks ' +
   'reasoning_bytes answer_bytes first_ms status prompt_tokens completion_tokens reasoning_tokens ' +
   'elapsed_ms cache_hit stopped truncated retries requested resolved matched whole_file fields ' +
   'version path_not_in_tree anchor_not_found anchor_too_long anchor_outside_excerpt unreadable ' +

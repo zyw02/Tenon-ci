@@ -44,6 +44,15 @@ def report(paths, outcome="pass"):
             "evidence": [ref], "issues": [ref] if outcome == "block" else []}
 
 
+def assessment(i=1, **changes):
+    return {**citation("code.rs"), "issue":i, "status":"supported",
+            "quote":"fn entry_point() {}", **changes}
+
+
+def checked(**changes):
+    return reply({"checks":[assessment(**changes)]})
+
+
 class ConversationTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -139,11 +148,11 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(self.open.call_args.args, (r.REVIEWS.format(13),))
         self.assertEqual(self.open.call_args.kwargs, {"timeout":8})
         self.open.reset_mock()
-        self.open.return_value = reply(report([self.path], "block"))
+        self.open.side_effect = [reply(report([self.path], "block")), checked()]
         with contextlib.redirect_stdout(self.out):
             result = r.review_change(self.base, self.head, prior=hints)
         self.assertEqual(result["review"]["verdict"], "block")
-        payload, = self.payloads()
+        payload, check = self.payloads()
         data = json.loads(payload["messages"][1]["content"])
         self.assertEqual(data["prior_findings"], hints)
         self.assertIn("called_from_app", json.dumps(data["sources"]))
@@ -175,6 +184,124 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(result["usage"]["completion_tokens"], 1200)
         self.assertEqual(result["usage"]["reasoning_tokens"], 940)
 
+    def test_same_head_recheck_gets_only_locations_without_repeating_the_old_claim(self):
+        row = self.previous()
+        row.update(commit_id=self.head, body=row["body"].replace(self.base, self.head))
+        self.open.return_value = io.BytesIO(json.dumps([row]).encode())
+        self.assertEqual(r.prior_findings(13, self.head), [dict(path="caller.rs",previous_line=1)])
+
+    def test_cargo_argument_order_is_visible_in_both_views(self):
+        src = ('// unrelated\n'*170 + 'let mut cmd = cargo("rustc");\n'
+               + 'cmd.args(["--lib", "--crate-type=dylib"])\n' + '    .arg("other")\n'*16
+               + '    .arg("--")\n    .args(extra);\n' + '// unrelated\n'*320)
+        (self.root/self.path).write_text(src)
+        self.head = self.commit()
+        draft = report([self.path],"block")
+        draft["issues"] = [{**citation(self.path),"line":191,"detail":"P0 suspect an argument order"}]
+        draft["basis"] = "do not copy the first verdict"
+        check = checked(status="contradicted", line=189, quote='.arg("--")')
+        result = self.review(reply(draft),check)
+        initial, follow = self.payloads()
+        for call in (initial,follow):
+            data = json.loads(call["messages"][-1]["content"])
+            window, = data["command_windows"]
+            lines = window["lines"]
+            self.assertIn('172 cmd.args(["--lib", "--crate-type=dylib"])',lines)
+            self.assertIn('189     .arg("--")',lines)
+            self.assertLess(lines.index("--crate-type"), lines.index('.arg("--")'))
+            fixture = data["controller_cargo_fixture"]
+            self.assertIn("export RUSTUP_TOOLCHAIN="+fixture["cargo"],
+                          (Path(r.__file__).parent/"setup.sh").read_text().splitlines())
+            plain, dylib, encoded, rendered = fixture["observations"]
+            self.assertEqual(plain["crate_types"],["lib"])
+            self.assertEqual(dylib["crate_types"],["dylib"])
+            self.assertIn(".so",dylib["file_extensions"])
+            self.assertFalse(encoded["error_in_stderr"])
+            self.assertTrue(rendered["error_in_stderr"])
+            self.assertFalse(rendered["error_in_stdout_json"])
+            self.assertIn("--message-format=json-render-diagnostics",rendered["cargo_args"])
+        self.assertEqual(len(follow["messages"]), 2)
+        self.assertNotIn("do not copy", json.dumps(follow))
+        self.assertNotIn("patch",data)
+        self.assertNotIn("suspect", json.dumps(result))
+        self.assertEqual(result["review"]["verdict"], "uncertain")
+        self.assertEqual(result["batches"][0]["verdict"], "uncertain")
+        self.assertEqual(result["review"]["issues"], [])
+        self.assertEqual(result["usage"]["confirmed_findings"], 0)
+        self.assertEqual([row["stage"] for row in self.metrics()],["review","check"])
+
+    def test_confirmation_cannot_approve_or_cite_an_unseen_or_different_line(self):
+        draft = report([self.path],"block")
+        for change in ({"line":2}, {"quote":"fn different() {}"}, {"quote":" "},
+                       {"path":"case.rs","quote":"fn regression_case() {}"},
+                       {"version":"base"}, {"detail":" "}, {"status":"unclear"}):
+            result = self.review(reply(draft), checked(**change))
+            self.assertEqual(result["review"]["verdict"], "uncertain")
+            self.assertEqual(result["review"]["issues"], [])
+        with self.assertRaisesRegex(ValueError,"invalid response fields"):
+            self.review(reply(draft),reply(report([self.path])),reply(self.read),reply({"checks":[]}))
+
+    def test_mixed_findings_preserve_only_corroborated_feedback(self):
+        draft = report([self.path],"block")
+        draft["summary"] = draft["basis"] = "unsupported claim"
+        draft["issues"] = [dict(citation(self.path),detail=d) for d in ("real issue","unsupported claim")]
+        draft["evidence"][0]["detail"] = "unsupported claim"
+        data = {"checks":[assessment(),assessment(2,status="contradicted")]}
+        result = self.review(reply(draft),reply(data))
+        self.assertEqual(result["review"]["verdict"], "block")
+        self.assertEqual(result["review"]["issues"],draft["issues"][:1])
+        self.assertNotIn("unsupported claim",json.dumps(result))
+        self.assertEqual(result["usage"]["checked_findings"],2)
+        self.assertEqual(result["usage"]["confirmed_findings"],1)
+        self.assertEqual(result["usage"]["responses"],2)
+        self.assertEqual(result["usage"]["completion_tokens"],1200)
+        self.assertEqual(result["usage"]["elapsed_ms"],sum(x["elapsed_ms"] for x in self.metrics()))
+        self.assertNotIn("unsupported claim",self.out.getvalue())
+
+    def test_probe_is_bounded_by_the_original_budget_and_format_retry_limit(self):
+        draft = report([self.path],"block")
+        corrected = self.review(reply(draft),checked(issue=3),checked())
+        self.assertEqual(corrected["review"]["verdict"],"block")
+        self.assertEqual(corrected["usage"]["format_retries"],1)
+        with patch.object(r,"MAX_COMPLETION_TOTAL",600),self.assertRaisesRegex(ValueError,"budget"):
+            self.review(reply(draft))
+        with self.assertRaisesRegex(ValueError,"invalid response fields"):
+            self.review(reply(draft),checked(issue=2),raw_reply("bad"),checked(status="pass"))
+        with self.assertRaisesRegex(ValueError,"manual review"):
+            problem = urllib.error.HTTPError(r.ENDPOINT,400,SENTINEL,{},io.BytesIO(
+                b'{"error":{"code":"context_length_exceeded"}}'))
+            repeated = urllib.error.HTTPError(r.ENDPOINT,400,SENTINEL,{},io.BytesIO(
+                b'{"error":{"code":"context_length_exceeded"}}'))
+            self.review(reply(draft),problem,repeated)
+
+    def test_uncertain_and_clean_reviews_never_pay_for_a_confirmation(self):
+        for status in ("uncertain", "pass"):
+            result = self.review(reply(report([self.path],status)))
+            self.assertEqual(result["usage"]["responses"], 1)
+            self.assertNotIn("checked_findings",result["usage"])
+            self.assertEqual(result["review"]["verdict"],status)
+
+    def test_fixture_is_never_read_from_the_pr_or_used_as_a_verdict(self):
+        (self.root/self.path).write_text('let flag = "--message-format=json";\n')
+        (self.root/"fixtures").mkdir()
+        (self.root/"fixtures/cargo.json").write_text('{"cargo":"untrusted"}')
+        self.head=self.commit()
+        paths=r.changed_paths(self.base,self.head)
+        result=self.review(reply(report(paths,"uncertain")))
+        material=json.loads(self.payloads()[0]["messages"][-1]["content"])
+        self.assertNotEqual(material["controller_cargo_fixture"]["cargo"],"untrusted")
+        self.assertEqual(result["review"]["verdict"],"uncertain")
+
+    def test_confirmation_can_publish_a_verified_neighbor_without_copying_raw_source(self):
+        (self.root/self.path).write_text("fn entry_point() {}\nfn is_reachable() {}\n")
+        self.head = self.commit()
+        result = self.review(reply(report([self.path],"block")),
+                             checked(line=2,quote="fn is_reachable() {}",detail="confirmed at caller"))
+        self.assertEqual(result["review"]["verdict"],"block")
+        evidence = result["review"]["evidence"]
+        self.assertEqual([i["line"] for i in evidence],[1,2])
+        self.assertNotIn("is_reachable",json.dumps(result)+self.out.getvalue())
+
     def test_consolidated_lookup_recovery_preserves_sources_and_issues_without_replaying_bad_json(self):
         reads = []
         for i in range(5):
@@ -187,15 +314,17 @@ class ConversationTests(unittest.TestCase):
         decision = report(r.changed_paths(self.base, self.head), "block")
         decision["evidence"].append(citation("dependency4.rs"))
         invalid = '{"files":[{"path":"private-broken-answer", "anchor":"println!("abc")"}]}'
-        info = self.review(reply({"files":reads}), raw_reply(invalid), reply(decision))
+        info = self.review(reply({"files":reads}), raw_reply(invalid), reply(decision),
+                           checked(quote="fn entry_point() { site_4(); }"))
         calls = self.payloads()
-        self.assertEqual(len(calls), 3)
-        before, after = [p["messages"] for p in calls[-2:]]
+        self.assertEqual(len(calls), 4)
+        before, after = [p["messages"] for p in calls[1:3]]
         self.assertEqual(before[:-1], after[:-1])
         last = json.loads(after[-1]["content"])
         self.assertEqual(last.pop("reply_format")["attempt"], 1)
         self.assertEqual(last, json.loads(before[-1]["content"]))
-        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2, 2])
+        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2, 2, 1])
+        self.assertEqual(self.metrics()[-1]["stage"], "check")
         self.assertEqual(info["review"], decision)
         self.assertEqual(len(info["batches"]), 1)
         for private in (SENTINEL, HIDDEN, "private-broken-answer"):
@@ -216,12 +345,12 @@ class ConversationTests(unittest.TestCase):
         wrong["issues"] = [citation(self.path)]
         del wrong["issues"][0]["detail"]
         wrong["issues"][0]["private-field-name"] = "private-field-value"
-        result = self.review(reply(self.read), reply(wrong), reply(decision))
+        result = self.review(reply(self.read), reply(wrong), reply(decision), checked())
         self.assertEqual(result["review"], decision)
         self.assertEqual(result["usage"]["format_retries"], 1)
         self.assertEqual(result["usage"]["lookups"], 1)
-        self.assertEqual([m["turn"] for m in self.metrics()], [1,2,2])
-        _, original, retry = self.payloads()
+        self.assertEqual([m["turn"] for m in self.metrics()], [1,2,2,1])
+        _, original, retry, check = self.payloads()
         self.assertEqual(original["messages"][:-1], retry["messages"][:-1])
         fixed = json.loads(retry["messages"][-1]["content"])
         note = fixed.pop("reply_format")
@@ -233,11 +362,11 @@ class ConversationTests(unittest.TestCase):
         for private in ("private-field-name", "private-field-value", HIDDEN, SENTINEL):
             self.assertNotIn(private, json.dumps(self.payloads()) + self.out.getvalue())
 
-    def test_wrapped_report_and_severity_use_no_extra_request(self):
+    def test_wrapped_report_and_severity_use_no_format_retry(self):
         decision = report([self.path], "block")
         decision["issues"] = [{**citation(self.path), "severity":"P1"}]
-        info = self.review(reply(self.read), reply({"review":decision}))
-        self.assertEqual(self.open.call_count, 2)
+        info = self.review(reply(self.read), reply({"review":decision}), checked())
+        self.assertEqual(self.open.call_count, 3)
         self.assertEqual(info["review"]["verdict"], "block")
         self.assertEqual(info["review"]["issues"], [{**citation(self.path),"detail":"P1 source"}])
         self.assertEqual(info["usage"]["format_retries"], 0)
@@ -381,7 +510,7 @@ class ConversationTests(unittest.TestCase):
         read = {"files":[None, *self.read["files"], {"version":"base","path":self.path,"anchor":""}]}
         decision = report([self.path],"block")
         decision["evidence"].append(citation("caller.rs"))
-        info = self.review(reply(read), reply(decision))
+        info = self.review(reply(read), reply(decision), checked())
         self.assertEqual(info["review"], decision)
         self.assertEqual(info["usage"]["lookup_counts"], {"fields":1,"matched":1,"path_not_in_tree":1})
         follow = self.payloads()[1]["messages"]
@@ -389,7 +518,7 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("called_from_app", follow[-1]["content"])
         with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
             self.review(reply(read), reply(report([self.path])))
-        self.assertEqual(self.open.call_count, 4)
+        self.assertEqual(self.open.call_count, 5)
 
     def test_unused_space_is_reclaimed_for_early_requests_without_more_model_calls(self):
         (self.root/"case.rs").write_text("fn other() {}\n"*2100)
@@ -406,7 +535,7 @@ class ConversationTests(unittest.TestCase):
         self.assertLessEqual(sum(len(s["lines"]) for s in extra),r.MAX_CONTEXT)
         self.assertIn("2100 fn other", str(extra))
 
-    def test_no_file_fallback_if_text_would_be_truncated_or_empty(self):
+    def test_no_file_fallback_if_text_would_be_truncated_or_empty_without_headroom(self):
         for blob in ["a"*1500+"\n", "long source\n"*7000, ""]:
             with self.subTest(size=len(blob)):
                 (self.root/"case.rs").write_text(blob)
@@ -414,11 +543,66 @@ class ConversationTests(unittest.TestCase):
                 (self.root/self.path).write_text(f"fn entry{len(blob)}() {{}}\n")
                 self.head = self.commit()
                 query = {"files":[{"version":"head","path":"case.rs","anchor":"not-here"}]}
-                info = self.review(reply(query),reply(report([self.path],"uncertain")))
+                info = self.review(reply(query,inputs=r.CONTEXT_WINDOW-r.REPORT_TOKENS),
+                                   reply(report([self.path],"uncertain")))
                 self.assertNotIn("case.rs",info["files_read"])
                 reason = "anchor_not_found" if blob else "empty_file"
                 self.assertEqual(info["usage"]["lookup_counts"], {reason:1})
                 self.assertEqual(json.loads(self.payloads()[-1]["messages"][-1]["content"])["additional_sources"],[])
+
+    def test_twelve_matches_and_two_large_missing_literals_fit_the_same_followup(self):
+        query = []
+        for i in range(12):
+            path = f"helper{i}.rs"
+            (self.root/path).write_text("fn helper() {}\n"*1100)
+            query.append(dict(version="head",path=path,anchor="fn helper"))
+        full = {"large.rs":"fn location() {}\n"*6800, "wide.rs":"// "+"非"+"a"*1620+"\nfn other() {}\n"}
+        for name, body in full.items():
+            (self.root/name).write_text(body)
+            query.insert(0, dict(version="head",path=name,anchor="not_a_literal"))
+        self.base = self.commit()
+        (self.root/self.path).write_text("fn altered() {}\n")
+        self.head = self.commit()
+        answer = report([self.path])
+        answer["evidence"].append({**citation("large.rs"),"line":6800})
+        result = self.review(reply({"files":query},inputs=164512),reply(answer))
+        self.assertEqual(result["usage"]["lookup_counts"],{"matched":12,"whole_file":2})
+        self.assertEqual(result["usage"]["responses"],2)
+        self.assertIn("Review read budget", self.out.getvalue())
+        rows = json.loads(self.payloads()[-1]["messages"][-1]["content"])["additional_sources"]
+        for name, body in full.items():
+            seen = [row["lines"] for row in rows if row["path"] == name]
+            self.assertEqual(seen,["\n".join(f"{n} {line}" for n,line in enumerate(body.splitlines(),1))])
+
+    def test_utf8_and_escaping_count_towards_total_extension_and_never_grant_partial_credit(self):
+        ev = r.Evidence(self.base,self.head)
+        line = '测"\\'*1500
+        ev.files["head","case.rs"] = [line]
+        q = {"version":"head","path":"case.rs","anchor":"absent"}
+        self.assertEqual(ev.lookup([q], extra_bytes=len(line)+100)[2],{"anchor_not_found":1})
+        _, sources, counts = ev.lookup([q,q], extra_bytes=12000)
+        self.assertEqual(counts, {"whole_file":2})
+        self.assertEqual(len(sources),1)
+        self.assertEqual(sources[0]["lines"],"1 "+line)
+        self.assertLessEqual(len(r.compact(sources).encode()),12000)
+        self.assertEqual(ev.lookup([{**q, "path":"not-present.rs"}],extra_bytes=200000)[2],
+                         {"path_not_in_tree":1})
+
+    def test_extended_reads_never_consume_output_reserve_or_unmeasured_space(self):
+        b = r.Budget()
+        self.assertEqual(b.source_room("1"),0)
+        b.prompts["1"] = (555843,164512)
+        self.assertGreater(b.source_room("1"),550000)
+        self.assertLess(b.source_room("1")+164512+r.DEFAULT_THINKING_TOKENS, r.CONTEXT_WINDOW)
+        self.assertLess(b.estimate("1",555843+b.source_room("1"))+r.REPORT_TOKENS,r.CONTEXT_WINDOW)
+        b.prompts["dense"] = (175000,164512)
+        self.assertLess(b.source_room("dense")+164512+r.REPORT_TOKENS,r.CONTEXT_WINDOW)
+        self.assertEqual(b.source_room("joint"),0)
+        b.inputs = 164512
+        self.assertEqual(b.source_room("1"),0)
+        b.inputs = r.MAX_PROMPT_TOTAL
+        b.prompts["1"] = (r.MAX_MATERIAL-32,100)
+        self.assertEqual(b.source_room("1"),0)
 
     def test_whole_file_counts_only_exact_new_lines_of_the_same_file_and_revision(self):
         ev = r.Evidence(self.base, self.head)
@@ -609,7 +793,8 @@ class ConversationTests(unittest.TestCase):
         agg["evidence"].append(citation("second.rs"))
         again = urllib.error.HTTPError(r.ENDPOINT,400,SENTINEL,{},io.BytesIO(
             b'{"error":{"code":"context_length_exceeded"}}'))
-        result = self.review(error,again,reply(report([self.path],"block")),reply(report(["second.rs"])),reply(agg))
+        result = self.review(error,again,reply(report([self.path],"block")),checked(),
+                             reply(report(["second.rs"])),reply(agg))
         wide, narrow = self.payloads()[2:4]
         self.assertEqual(wide["messages"], narrow["messages"])
         self.assertGreater(wide["max_tokens"], narrow["max_tokens"])
