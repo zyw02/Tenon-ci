@@ -112,8 +112,8 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual([len(p["messages"]) for p in calls], [2, 4])
         self.assertEqual(calls[1]["messages"][1], calls[0]["messages"][1])
         self.assertIn(r.READ_SOURCE, calls[0]["messages"][0]["content"])
-        self.assertNotIn(r.READ_SOURCE, calls[1]["messages"][0]["content"])
-        self.assertIn(r.FINAL_ONLY, calls[1]["messages"][0]["content"])
+        self.assertEqual(calls[0]["messages"], calls[1]["messages"][:2])
+        self.assertIn(r.FINAL_ONLY, json.loads(calls[1]["messages"][-1]["content"])["notice"])
         self.assertEqual(json.loads(calls[1]["messages"][2]["content"]), follow)
         self.assertIn("regression_case", calls[1]["messages"][-1]["content"])
         self.assertIn("called_from_app", calls[1]["messages"][-1]["content"])
@@ -203,13 +203,11 @@ class ConversationTests(unittest.TestCase):
 
     def test_new_queries_do_not_restart_browsing_after_the_consolidated_read(self):
         second = {"files": [{"version":"head", "path":"case.rs", "anchor":"regression_case"}]}
-        info = self.review(reply(self.read), reply(second), reply(report([self.path], "uncertain")))
-        prev, final = [p["messages"] for p in self.payloads()[-2:]]
-        self.assertEqual(final[:-1], prev[:-1])
-        self.assertNotIn("regression_case", final[-1]["content"])
-        self.assertNotIn("case.rs", info["files_read"])
-        self.assertEqual(info["review"]["verdict"], "uncertain")
-        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2, 2])
+        with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
+            self.review(reply(self.read), reply(second), reply(report([self.path])))
+        self.assertNotIn("regression_case", json.dumps(self.payloads()))
+        self.assertIn('"repeated":1', self.out.getvalue())
+        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2])
 
     def test_invalid_syntax_uses_one_shared_retry_budget_across_turns(self):
         bad = '{"verdict":"pass",'
@@ -243,35 +241,109 @@ class ConversationTests(unittest.TestCase):
                 self.review(failed, reply(valid))
             self.assertEqual(self.open.call_count, n + 1)
 
-    def test_invalid_lookup_can_be_corrected_once_without_echoing_any_untrusted_values(self):
+    def test_bad_requests_are_classified_without_a_full_review_retry(self):
         ref = self.read["files"][0]
-        for invalid in ([], [ref]*15, [{**ref, "path":"../private-file"}],
-                        [{**ref, "anchor":"x"*161}], [{**ref, "version":"future"}],
-                        [{**ref, "anchor":"missing-anchor"}]):
-            with self.subTest(invalid=invalid):
-                info = self.review(reply({"files":invalid}), reply(self.read), reply(report([self.path])))
-                self.assertEqual(info["review"]["verdict"], "pass")
-                self.assertIn("caller.rs", info["files_read"])
-                self.assertEqual([m["turn"] for m in self.metrics()[-3:]], [1, 1, 2])
-                for private in ("../private-file", "missing-anchor", "x"*161):
+        cases = [
+            ([], "invalid_count"), ([ref]*15, "over_limit"), (None, "fields"), ([None], "fields"),
+            ([{**ref, "path":"../private-file"}], "path_not_in_tree"),
+            ([{**ref, "anchor":"x"*161}], "anchor_too_long"),
+            ([{**ref, "version":"future"}], "version"),
+            ([{**ref, "path":[]}], "fields"), ([{**ref, "anchor":42}], "fields"),
+        ]
+        for items, reason in cases:
+            with self.subTest(items=items):
+                info = self.review(reply({"files":items}), reply(report([self.path],"uncertain")))
+                self.assertEqual(info["review"]["verdict"], "uncertain")
+                self.assertEqual(info["usage"]["lookup_counts"][reason], 1)
+                self.assertEqual(info["usage"]["format_retries"], 0)
+                self.assertEqual([m["turn"] for m in self.metrics()[-2:]], [1, 2])
+                self.assertIn(reason, self.out.getvalue())
+                follow = json.loads(self.payloads()[-1]["messages"][-1]["content"])
+                self.assertEqual(follow["unresolved"], {reason:1})
+                for private in ("../private-file", "future", "x"*161):
                     self.assertNotIn(private, json.dumps(self.payloads()) + self.out.getvalue())
+
+    def test_absent_anchor_supplies_exact_pinned_file_without_an_extra_round(self):
+        query = {"files":[*self.read["files"],
+                          {"version":"base","path":"./case.rs","anchor":"missing-anchor"}]}
+        decision = report([self.path])
+        decision["evidence"].append({**citation("case.rs"), "version":"base"})
+        info = self.review(reply(query), reply(decision))
+        self.assertEqual(info["review"], decision)
+        self.assertEqual(info["usage"]["lookup_counts"], {"matched":1,"whole_file":1})
+        self.assertEqual([m["turn"] for m in self.metrics()], [1, 2])
+        first, final = self.payloads()
+        self.assertEqual(final["messages"][1], first["messages"][1])
+        follow = json.loads(final["messages"][-1]["content"])
+        self.assertIn("whole_files", follow)
+        self.assertEqual(follow["additional_sources"], [
+            {"version":"head","path":"caller.rs","lines":"1 fn called_from_app() {}"},
+            {"version":"base","path":"case.rs","lines":"1 fn regression_case() {}"}])
+        self.assertNotIn("missing-anchor", json.dumps(final) + self.out.getvalue())
+        self.assertNotIn("Review retry", self.out.getvalue())
+
+    def test_mixed_request_keeps_valid_evidence_and_blockers_but_never_passes(self):
+        read = {"files":[None, *self.read["files"], {"version":"base","path":self.path,"anchor":""}]}
+        decision = report([self.path],"block")
+        decision["evidence"].append(citation("caller.rs"))
+        info = self.review(reply(read), reply(decision))
+        self.assertEqual(info["review"], decision)
+        self.assertEqual(info["usage"]["lookup_counts"], {"fields":1,"matched":1,"path_not_in_tree":1})
+        follow = self.payloads()[1]["messages"]
+        self.assertEqual(json.loads(follow[2]["content"]), self.read)
+        self.assertIn("called_from_app", follow[-1]["content"])
+        with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
+            self.review(reply(read), reply(report([self.path])))
+        self.assertEqual(self.open.call_count, 4)
+
+    def test_unused_space_is_reclaimed_for_early_requests_without_more_model_calls(self):
+        (self.root/"case.rs").write_text("fn other() {}\n"*2100)
+        self.base = self.commit()
+        (self.root/self.path).write_text("fn latest() {}\n")
+        self.head = self.commit()
+        q = {"files":[{"version":"head","path":"case.rs","anchor":"missing"},*self.read["files"]]}
+        answer = report([self.path])
+        answer["evidence"].append({**citation("case.rs"),"line":2100})
+        info = self.review(reply(q),reply(answer))
+        self.assertEqual(info["usage"]["lookup_counts"], {"matched":1,"whole_file":1})
+        self.assertEqual(self.open.call_count,2)
+        extra = json.loads(self.payloads()[-1]["messages"][-1]["content"])["additional_sources"]
+        self.assertLessEqual(sum(len(s["lines"]) for s in extra),r.MAX_CONTEXT)
+        self.assertIn("2100 fn other", str(extra))
+
+    def test_no_file_fallback_if_text_would_be_truncated_or_empty(self):
+        for blob in ["a"*1500+"\n", "long source\n"*7000, ""]:
+            with self.subTest(size=len(blob)):
+                (self.root/"case.rs").write_text(blob)
+                self.base = self.commit()
+                (self.root/self.path).write_text(f"fn entry{len(blob)}() {{}}\n")
+                self.head = self.commit()
+                query = {"files":[{"version":"head","path":"case.rs","anchor":"not-here"}]}
+                info = self.review(reply(query),reply(report([self.path],"uncertain")))
+                self.assertNotIn("case.rs",info["files_read"])
+                reason = "anchor_not_found" if blob else "empty_file"
+                self.assertEqual(info["usage"]["lookup_counts"], {reason:1})
+                self.assertEqual(json.loads(self.payloads()[-1]["messages"][-1]["content"])["additional_sources"],[])
 
     def test_unknown_or_repeated_request_never_authorizes_a_pass_or_loops(self):
         bad = {"files": [{"version":"head", "path":"../file", "anchor":""}]}
-        for actions in ([bad, report([self.path])], [bad, bad],
-                        [self.read, self.read, report([self.path])], [self.read]*3):
+        for actions in ([bad, report([self.path])], [bad, bad], [self.read, self.read]):
             before = self.open.call_count
             with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
                 self.review(*[reply(a) for a in actions], reply(report([self.path])))
             self.assertEqual(self.open.call_count, before + len(actions))
 
     def test_invalid_request_cannot_make_unsent_line_citable(self):
-        bad = {"files": [*self.read["files"], {"version":"head","path":"case.rs","anchor":"invalid"}]}
-        corrected = {"files": [{"version":"head","path":"case.rs","anchor":""}]}
-        decision = report([self.path])
-        decision["evidence"].append(citation("caller.rs"))
+        bad = {"files": [*self.read["files"], {"version":"future","path":"case.rs","anchor":""}]}
+        decision = report([self.path],"block")
+        decision["evidence"].append(citation("case.rs"))
         with self.assertRaisesRegex(ValueError, "citation outside"):
-            self.review(reply(bad), reply(corrected), reply(decision))
+            self.review(reply(bad), reply(decision))
+
+    def test_line_ranges_do_not_include_gaps_across_deduplicated_excerpts(self):
+        ev = r.Evidence(self.base, self.head)
+        ev.cite_sources([{"version":"head","path":"code.rs","lines":"1 line\n3 line\n4 line"}])
+        self.assertEqual(ev.ranges["head","code.rs"], [(1,1),(3,4)])
 
     def test_last_file_and_anchor_are_present_even_with_long_lines_in_all_fourteen_files(self):
         requests = []
@@ -342,6 +414,22 @@ class ConversationTests(unittest.TestCase):
         self.assertLess(first["max_tokens"], second["max_tokens"])
         self.assertEqual(second["max_tokens"], r.REPORT_TOKENS)
         self.assertEqual(first["messages"], second["messages"])
+
+    def test_cache_hits_are_observations_not_extra_review_budget(self):
+        def cached(answer, hit, miss):
+            data = json.loads(reply(answer).read())
+            data["usage"].update(prompt_cache_hit_tokens=hit, prompt_cache_miss_tokens=miss)
+            return io.BytesIO(json.dumps(data).encode())
+        info = self.review(cached(self.read,0,5000),cached(report([self.path]),4800,200))
+        self.assertEqual(info["usage"]["prompt_cache_hit_tokens"],4800)
+        self.assertEqual(info["usage"]["prompt_cache_miss_tokens"],5200)
+        self.assertEqual(info["usage"]["prompt_tokens"],10000)
+        for hit, miss in ((True,4999), (5001,0), (None,0)):
+            info = self.review(cached(report([self.path]),hit,miss))
+            self.assertIsNone(info["usage"]["prompt_cache_hit_tokens"])
+            self.assertIsNone(info["usage"]["prompt_cache_miss_tokens"])
+        with patch.object(r,"MAX_PROMPT_TOTAL",9000), self.assertRaisesRegex(ValueError,"budget"):
+            self.review(cached(self.read,5000,0),cached(report([self.path]),5000,0))
 
     def test_budget_is_shared_and_unused_capacity_is_not_billed_twice(self):
         with patch.object(r,"MAX_COMPLETION_TOTAL",999):
