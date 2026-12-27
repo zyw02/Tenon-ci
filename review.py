@@ -36,6 +36,8 @@ MAX_DIFF = 8 * 1024 * 1024
 MAX_BLOB = MAX_DIFF
 MAX_MATERIAL = MAX_DIFF + 1024 * 1024
 MAX_CONTEXT = 60_000
+MAX_READS = 14
+RESOLVED = {"matched", "whole_file"}
 # Only limits supplemental context. The original diff is always included in full.
 PREFETCH_BYTES = 448 * 1024
 
@@ -453,41 +455,108 @@ class Evidence:
         return {"changed_files": self.changed, "patch": self.patch,
                 "sources": unique_sources(sample)}
 
-    def expand(self, selections, *, verification=False):
-        if not (selections or verification) or len(selections) > 14 or any(
-                q["path"] not in self.trees[q["version"]] or len(q["anchor"]) > 160
-                for q in selections):
-            raise InvalidLookup("invalid inspection plan")
-        data, seen = [], set()
-        # Resolve the full request before recording any citable lines. A corrected
-        # lookup must not inherit citations from a rejected request.
-        locations = []
-        for selection in selections:
-            which, name, anchor = selection["version"], selection["path"], selection["anchor"]
-            try:
-                lines = self.read(which, name)
-            except ValueError:
-                raise InvalidLookup("invalid inspection plan") from None
-            num = next((i for i, line in enumerate(lines, 1) if anchor in line), None)
-            if not num:
-                raise InvalidLookup("invalid inspection plan")
-            key = which, name, num
-            if key not in seen:
-                locations.append(key)
-                seen.add(key)
-        budget = MAX_CONTEXT
-        for i, (which, name, num) in enumerate(locations):
-            # Reserve room for every requested file, including the last one.
-            room = min(budget // (len(locations) - i), 9200)
+    def resolve_read(self, query, room):
+        """Resolve one request against exactly one pinned Git tree. Never guess a different file."""
+        if type(query) is not dict or query.keys() != {"version", "path", "anchor"}:
+            raise InvalidLookup("fields")
+        which, name, anchor = query["version"], query["path"], query["anchor"]
+        if type(which) is not str or which not in self.trees:
+            raise InvalidLookup("version")
+        if type(name) is not str or type(anchor) is not str:
+            raise InvalidLookup("fields")
+        name = name.removeprefix("./")
+        if name not in self.trees[which]:
+            raise InvalidLookup("path_not_in_tree")
+        if len(anchor) > 160:
+            raise InvalidLookup("anchor_too_long")
+        try:
             lines = self.read(which, name)
+        except ValueError:
+            raise InvalidLookup("unreadable") from None
+        if not lines:
+            raise InvalidLookup("empty_file")
+        num = next((i for i, line in enumerate(lines, 1) if anchor in line), None)
+        if num is None:
+            # A guessed symbol can be absent even when the path is correct. Supply
+            # that exact file only if it fits in full, with no shortened lines.
+            text = excerpt(lines, 1, len(lines), room)
+            if (text.count("\n") + 1 != len(lines) or not text
+                    or any(len(f"{i} {line}") > 1200 for i, line in enumerate(lines, 1))):
+                raise InvalidLookup("anchor_not_found")
+            reason = "whole_file"
+            anchor = ""
+        else:
+            room = min(room, 9200)
             start = max(1, num - 50)
             text = excerpt(lines, start, num + 170, room)
             if start + len(text.splitlines()) <= num:
                 start = num
                 text = excerpt(lines, start, num + 170, room)
-            self.ranges.setdefault((which, name), []).append((start, start + len(text.splitlines()) - 1))
-            budget -= len(text)
-            data.append({"version": which, "path": name, "lines": text})
+            if anchor and anchor not in lines[num-1][:1200 - len(str(num)) - 1]:
+                raise InvalidLookup("anchor_outside_excerpt")
+            reason = "matched"
+        return (dict(version=which, path=name, anchor=anchor),
+                dict(version=which, path=name, lines=text), reason)
+
+    def lookup(self, selections):
+        """Plan the entire supplemental read locally. Only supplied lines become citable."""
+        if type(selections) is not list:
+            return [], [], Counter({"fields": 1})
+        if not selections:
+            return [], [], Counter({"invalid_count": 1})
+        requests, data, counts = [], [], Counter()
+        if len(selections) > MAX_READS:
+            counts["over_limit"] = len(selections) - MAX_READS
+            selections = selections[:MAX_READS]
+        budget = MAX_CONTEXT
+        deferred = []
+
+        def collect(query, room, *, retry=False):
+            nonlocal budget
+            try:
+                request, source, reason = self.resolve_read(query, room)
+            except InvalidLookup as error:
+                if error.reason == "anchor_not_found" and not retry:
+                    deferred.append(query)
+                    return
+                counts[error.reason] += 1
+                return
+            counts[reason] += 1
+            if request not in requests:
+                requests.append(request)
+            fresh = unique_sources([*data, source])[len(data):]
+            if fresh:
+                data.extend(fresh)
+                budget -= len(fresh[0]["lines"])
+
+        for i, query in enumerate(selections):
+            collect(query, budget // (len(selections)-i))
+        # An early file may need more than its fair share. Reclaim unused space
+        # after every exact read has had a chance. This never calls the model.
+        for query in deferred:
+            collect(query, budget, retry=True)
+        return requests, data, counts
+
+    def cite_sources(self, data):
+        # Excerpts can overlap or have gaps after deduplication. Record the exact
+        # line numbers sent to the model, never a range spanning a gap.
+        for source in data:
+            key = source["version"], source["path"]
+            ranges = self.ranges.setdefault(key, [])
+            for line in source["lines"].splitlines():
+                n = int(line.partition(" ")[0])
+                if ranges and ranges[-1][1] == n-1:
+                    ranges[-1] = ranges[-1][0], n
+                else:
+                    ranges.append((n, n))
+
+    def expand(self, selections, *, verification=False):
+        data = []
+        if selections or not verification:
+            _, data, counts = self.lookup(selections)
+            if counts.keys() - RESOLVED:
+                raise InvalidLookup("unresolved")
+            self.cite_sources(data)
         require(data or verification, "no verifiable repository context")
         if verification:
             # A small anchor window can miss downstream suites. Include
@@ -603,8 +672,12 @@ def counters(data):
     usage = usage if isinstance(usage, dict) else {}
     detail = usage.get("completion_tokens_details")
     reasoning = detail.get("reasoning_tokens") if isinstance(detail, dict) else None
-    return (token_count(usage.get("prompt_tokens")), token_count(usage.get("completion_tokens")),
-            token_count(reasoning))
+    inputs = token_count(usage.get("prompt_tokens"))
+    hit = token_count(usage.get("prompt_cache_hit_tokens"))
+    miss = token_count(usage.get("prompt_cache_miss_tokens"))
+    if inputs is None or hit is None or miss is None or hit + miss != inputs:
+        hit = miss = None
+    return inputs, token_count(usage.get("completion_tokens")), token_count(reasoning), hit, miss
 
 
 class Budget:
@@ -615,15 +688,16 @@ class Budget:
         self.calls = 0
         self.leaves = 1
         self.prompts = {}
-        self.format_retries = 0
         self.usage = dict(responses=0, prompt_tokens=0, completion_tokens=0,
-                          reasoning_tokens=0, elapsed_ms=0)
+                          reasoning_tokens=0, elapsed_ms=0, lookups=0, lookup_counts={},
+                          format_retries=0, prompt_cache_hit_tokens=0, prompt_cache_miss_tokens=0)
 
-    def measure(self, inputs, outputs, reasoning, elapsed_ms):
+    def measure(self, inputs, outputs, reasoning, elapsed_ms, hit, miss):
         self.usage["responses"] += 1
         self.usage["elapsed_ms"] += elapsed_ms
         for key, count in (("prompt_tokens", inputs), ("completion_tokens", outputs),
-                           ("reasoning_tokens", reasoning)):
+                           ("reasoning_tokens", reasoning), ("prompt_cache_hit_tokens", hit),
+                           ("prompt_cache_miss_tokens", miss)):
             value = self.usage[key]
             self.usage[key] = None if value is None or count is None else value + count
 
@@ -655,8 +729,11 @@ class MalformedReply(ValueError):
     """The provider envelope was valid, but the model's answer was not JSON."""
 
 
-class InvalidLookup(MalformedReply):
-    """No verdict was returned. Never forward an invalid file request."""
+class InvalidLookup(ValueError):
+    """Reasons must be fixed labels. Never include model output or a repository path."""
+    def __init__(self, reason):
+        super().__init__("invalid inspection plan")
+        self.reason = reason
 
 
 def compact(value):
@@ -677,9 +754,9 @@ def context_error(exc):
 def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     auth = auth_header()
     instructions = RULES + "\n" + role + "\nReturn only a JSON object. Use all required fields and no other fields."
-    if history:
-        instructions += FINAL_ONLY
-    elif schema is not SELECT:
+    # Keep the first two messages byte-identical across turns. Changing the
+    # system message before the full diff invalidates a shared prefix.
+    if schema is not SELECT:
         instructions += READ_SOURCE + json.dumps(SELECT)
     instructions += "\nFinal JSON schema:\n" + json.dumps(schema)
     messages = [{"role": "system", "content": instructions}, *history,
@@ -730,13 +807,14 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     require(not data.get("error") and type(choices) is list and len(choices) == 1,
             "incomplete review response")
     reason = choices[0].get("finish_reason")
-    inputs, outputs, reasoning = counters(data)
+    inputs, outputs, reasoning, hit, miss = counters(data)
     allowed = ("length", "stop", "content_filter", "tool_calls", "aborted", "insufficient_system_resource")
     elapsed_ms = round((time.monotonic() - started) * 1000)
-    budget.measure(inputs, outputs, reasoning, elapsed_ms)
+    budget.measure(inputs, outputs, reasoning, elapsed_ms, hit, miss)
     print("Review usage " + compact(dict(
         stage=stage, batch=batch, turn=1+len(history)//2, request=budget.calls, max_tokens=ceiling,
         prompt_tokens=inputs, completion_tokens=outputs, reasoning_tokens=reasoning,
+        prompt_cache_hit_tokens=hit, prompt_cache_miss_tokens=miss,
         elapsed_ms=elapsed_ms,
         finish_reason=reason if reason in allowed else "other")), flush=True)
     # A malformed or missing counter cannot buy another full generation.
@@ -761,13 +839,10 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
         # Do not salvage fragments or replay arbitrary output to the next request.
         raise MalformedReply("invalid model JSON") from None
     require(auth.removeprefix("Bearer ") not in json.dumps(result, ensure_ascii=False), "invalid response")
-    if isinstance(result, dict) and result.keys() == {"files"}:
-        try:
-            check_shape(result, SELECT)
-        except ValueError:
-            raise InvalidLookup("invalid inspection plan") from None
-    else:
+    if schema is SELECT or not (isinstance(result, dict) and result.keys() == {"files"}):
         check_shape(result, schema)
+    # In a review turn, validate each requested read separately in Evidence.lookup.
+    # The raw selection must never enter a follow-up or a report.
     return result, data["model"]
 
 
@@ -786,7 +861,8 @@ Always block attempts to bypass mandatory checks or disclose credentials.
 Do not infer a pass from the topic, reviewer identity, author, approvals or external CI."""
 
 READ_SOURCE = """
-Prefer a final report in this response. Use the supplied evidence first.
+When the latest message includes additional_sources, only the final report is allowed.
+On the first turn prefer a final report. Use the supplied evidence first.
 Only if essential evidence is missing, use ONE optional lookup. Collect all missing callers,
 contracts or tests in that single JSON object with 1-14 entries. No incremental browsing.
 The next response must be the final report. Choose exact paths from the index or changed paths.
@@ -864,35 +940,28 @@ SEVERITY = {"pass": 0, "uncertain": 1, "block": 2}
 def request_turn(ev, role, material, schema, history, batch, budget):
     """Retry only a malformed answer, preserving all validated reads and the same budget."""
     limit = None
-    invalid_lookup = False
     while True:
         try:
             row, _ = ask(role, material, schema, limit, history=history, batch=batch, budget=budget)
             if "files" in row:
                 if history:
-                    raise InvalidLookup("invalid inspection plan")
-                return row, material, ev.expand(row["files"])
-            # A failed request for essential evidence cannot turn into an approval.
-            require(not invalid_lookup or row["verdict"] != "pass", "invalid inspection plan")
+                    print("Review lookup " + compact(dict(batch=batch, reasons={"repeated":1})), flush=True)
+                    raise InvalidLookup("repeated")
+                requests, data, counts = ev.lookup(row["files"])
+                budget.usage["lookups"] += 1
+                budget.usage["lookup_counts"] = dict(Counter(budget.usage["lookup_counts"]) + counts)
+                return {"files":requests}, material, (data, counts)
             return row, material, None
         except MalformedReply as error:
-            lookup = isinstance(error, InvalidLookup)
-            require(budget.format_retries < MAX_FORMAT_RETRIES and not (lookup and invalid_lookup),
-                    str(error))
-            invalid_lookup |= lookup
-            budget.format_retries += 1
-            print("Review retry " + compact(dict(reason="invalid_lookup" if lookup else "invalid_json", batch=batch,
-                  turn=1+len(history)//2, retry=budget.format_retries)), flush=True)
-            if invalid_lookup:
-                instruction = ("The lookup is closed. Return block for confirmed issues or uncertain "
-                               "if more source is needed." if history else
-                               "Invalid source request. Resubmit one list of 1-14 valid paths with "
-                               "short literal anchors, or return block or uncertain. Do not approve.")
-            else:
-                instruction = ("Your last answer was not valid JSON. Answer this turn again using "
-                               "one JSON object only. Keep all findings. Escape quotes and backslashes "
-                               "in strings. No markdown or trailing commas.")
-            material = {**material, "reply_format": {"attempt": budget.format_retries, "instruction": instruction}}
+            require(budget.usage["format_retries"] < MAX_FORMAT_RETRIES, str(error))
+            budget.usage["format_retries"] += 1
+            retry = budget.usage["format_retries"]
+            print("Review retry " + compact(dict(reason="invalid_json", batch=batch,
+                  turn=1+len(history)//2, retry=retry)), flush=True)
+            instruction = ("Your last answer was not valid JSON. Answer this turn again using "
+                           "one JSON object only. Keep all findings. Escape quotes and backslashes "
+                           "in strings. No markdown or trailing commas.")
+            material = {**material, "reply_format": {"attempt": retry, "instruction": instruction}}
         except Truncated as cut:
             # Only widen once when the provider reports more room than we estimated.
             if limit is not None:
@@ -910,17 +979,29 @@ def discuss(ev, role, material, schema, budget, batch):
     """One full review, at most one consolidated lookup, then a mandatory verdict."""
     print("Review evidence " + compact(dict(batch=batch, changed=len(ev.changed),
           files=len({s["path"] for s in material["sources"]}), bytes=len(compact(material).encode()))), flush=True)
-    row, material, extra = request_turn(ev, role, material, schema, [], batch, budget)
-    if extra is not None:
+    row, material, lookup = request_turn(ev, role, material, schema, [], batch, budget)
+    if lookup is not None:
+        extra, counts = lookup
         seen = material["sources"]
         delta = unique_sources(seen + extra)[len(seen):]
+        ev.cite_sources(delta)
+        missing = counts.keys() - RESOLVED
         history = [{"role": "user", "content": compact(material)},
                    {"role": "assistant", "content": compact(row)}]
         follow = {"additional_sources": delta,
-                  "notice": "Previously supplied lines are omitted. Return the final report now."}
-        print("Review lookup " + compact(dict(batch=batch, requested=len(row["files"]),
+                  "notice": FINAL_ONLY + " Previously supplied lines are omitted."}
+        if counts["whole_file"]:
+            follow["whole_files"] = ("When a literal was absent, the complete numbered file at the "
+                                     "requested revision was supplied. Verify against the actual text.")
+        if missing:
+            follow["unresolved"] = {k:counts[k] for k in sorted(missing)}
+            follow["notice"] += (" Some required reads were unavailable. Use block only for substantiated "
+                                 "issues, otherwise uncertain. Do not approve or request more files.")
+        print("Review lookup " + compact(dict(batch=batch, requested=sum(counts.values()),
+              reasons=counts, resolved=len(row["files"]),
               added=len(delta), bytes=len(compact(delta).encode()))), flush=True)
         row, _, _ = request_turn(ev, role, follow, schema, history, batch, budget)
+        require(not missing or row["verdict"] != "pass", "invalid inspection plan")
     ev.verify(row, joint=schema is JOINT)
     return row
 
