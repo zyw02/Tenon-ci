@@ -1,0 +1,5 @@
+name: Review with live progress
+description: Run the read-only reviewer and publish diagnostic counters independently of the verdict.
+runs:
+  using: node24
+  main: run.cjs
