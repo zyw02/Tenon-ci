@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from http.client import IncompleteRead
 import json
 import os
+import ssl
 import time
 
 
@@ -24,6 +26,15 @@ class Progress:
 
 
 progress = Progress()
+
+
+class StreamInterrupted(ValueError):
+    """Only a lost connection before any answer or finish may be retried."""
+    def __init__(self, cause, *, chunks, reasoning, answers, finished, elapsed_ms):
+        super().__init__("review stream interrupted")
+        self.retryable = not answers and not finished
+        self.metrics = dict(chunks=chunks, reasoning_bytes=reasoning, answer_bytes=answers,
+                            elapsed_ms=elapsed_ms, finished=int(finished), **{cause: 1})
 
 
 def require(condition):
@@ -50,12 +61,22 @@ def read_stream(res, model, identities, unique_object, *, start=None):
             progress.send(state, **identities, chunks=chunks, reasoning_bytes=reasoning,
                           answer_bytes=answers, first_ms=first_ms)
 
+    def lost(cause):
+        return StreamInterrupted(cause, chunks=chunks, reasoning=reasoning, answers=answers,
+                                 finished=finish is not None,
+                                 elapsed_ms=round((time.monotonic() - start) * 1000))
+
     sample("waiting")
     while True:
         # Bound both wire traffic and accumulated content. Never buffer the event stream.
-        raw = res.readline(4_000_001)
+        try:
+            raw = res.readline(4_000_001)
+        except IncompleteRead:
+            raise lost("incomplete_read") from None
+        except (ConnectionError, ssl.SSLEOFError):
+            raise lost("connection_lost") from None
         if not raw:
-            raise ValueError("review stream interrupted")
+            raise lost("eof")
         size += len(raw)
         require(len(raw) <= 4_000_000 and size <= 512 * 1024 * 1024)
         line = raw.strip()

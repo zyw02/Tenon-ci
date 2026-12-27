@@ -1,10 +1,12 @@
 """Synthetic SSE responses, including a lost connection after the last text fragment."""
 import contextlib
 from email.message import Message
+from http.client import IncompleteRead
 import io
 import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 from unittest.mock import patch
@@ -107,6 +109,63 @@ class Stream(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.parse(THINK+ANSWER+END+DONE)["usage"],USAGE)
 
+    def test_transport_exceptions_report_only_counters(self):
+        for exc, cause in ((IncompleteRead(HIDDEN.encode()), "incomplete_read"),
+                           (ConnectionResetError(HIDDEN), "connection_lost"),
+                           (ssl.SSLEOFError(HIDDEN), "connection_lost")):
+            response=stream(b"")
+            with self.subTest(cause=cause), patch.object(response, "readline",
+                    side_effect=[THINK.strip()+b"\n", exc]):
+                with self.assertRaises(s.StreamInterrupted) as failure:
+                    s.read_stream(response,r.MODEL,{},r.unique_object)
+                err=failure.exception
+                self.assertTrue(err.retryable)
+                self.assertEqual(err.metrics[cause],1)
+                self.assertEqual(err.metrics["chunks"],1)
+                self.assertEqual(err.metrics["answer_bytes"],0)
+                self.assertNotIn(HIDDEN,str(err)+str(err.metrics))
+
+    def test_one_retry_per_review_never_replaces_an_answer_or_a_terminal_frame(self):
+        response=THINK+event({"content":json.dumps(report(["x"]))})+END+DONE
+        with patch.dict(os.environ,DEEPSEEK_API_KEY=SENTINEL), \
+                patch.object(r.urllib.request,"build_opener") as b, patch.object(r.time,"sleep") as delay, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            op=b.return_value.open
+            budget=r.Budget()
+            op.side_effect=[stream(THINK),stream(response),stream(b""),stream(response)]
+            self.assertEqual(r.ask("judge",{},r.REPORT,None,budget=budget)[0],report(["x"]))
+            with self.assertRaises(s.StreamInterrupted):
+                r.ask("judge",{},r.REPORT,None,budget=budget)
+            self.assertEqual(op.call_count,3)
+            for raw in (THINK+event({"content":'{"verdict":"block"'}),THINK+END,
+                        THINK+ANSWER+END,THINK+ANSWER+DONE,event({},model="other"),
+                        b'data: {"error":"unavailable"}\n',b'data: not-json\n'):
+                before=op.call_count
+                op.side_effect=[stream(raw),stream(response)]
+                with self.subTest(n=len(raw)),self.assertRaises(ValueError):
+                    r.ask("judge",{},r.REPORT,None)
+                self.assertEqual(op.call_count,before+1)
+            delay.assert_called_once_with(7)
+        self.assertNotIn(HIDDEN,out.getvalue())
+        self.assertNotIn("verdict",out.getvalue())
+
+    def test_repeat_disconnect_or_insufficient_budget_stops_without_an_extra_call(self):
+        with patch.dict(os.environ,DEEPSEEK_API_KEY=SENTINEL), \
+                patch.object(r.urllib.request,"build_opener") as b, patch.object(r.time,"sleep") as delay, \
+                contextlib.redirect_stdout(io.StringIO()):
+            op=b.return_value.open
+            for field, limit in (("inputs",r.CONTEXT_WINDOW),("outputs",r.REPORT_TOKENS),
+                                 ("calls",2*r.MAX_BATCHES+1),("calls",0)):
+                budget=r.Budget()
+                setattr(budget,field,limit)
+                before=op.call_count
+                op.side_effect=[stream(THINK),stream(THINK)]
+                with self.subTest(field=field),self.assertRaises(s.StreamInterrupted):
+                    r.ask("judge",{},r.REPORT,None,budget=budget)
+                self.assertEqual(op.call_count,before+(2 if limit==0 else 1))
+                self.assertEqual(budget.usage["responses"],0)
+            delay.assert_called_once_with(7)
+
     def test_streaming_truncation_or_unconfirmed_reasoning_stays_blocking(self):
         with patch.dict(os.environ,DEEPSEEK_API_KEY=SENTINEL), \
                 patch.object(r.urllib.request,"build_opener") as b,contextlib.redirect_stdout(io.StringIO()):
@@ -127,6 +186,9 @@ for (const sample of [{phase:'thought'}, {phase:'thinking',line:'not metrics'},
                        {phase:'response',prompt_tokens:3.2}, {phase:'response',request:true}])
     assert.equal(parse(JSON.stringify(sample)),undefined)
 assert.deepEqual(parse('{"phase":"waiting","request":2}'),{phase:'waiting',request:2})
+const lost={phase:'retry',interrupted:1,request:2,turn:2,finished:0,eof:1,answer_bytes:0}
+assert.deepEqual(parse(JSON.stringify(lost)),lost)
+assert.equal(parse(JSON.stringify({...lost,partial:'text'})),undefined)
 const e=reviewerEnv({DEEPSEEK_API_KEY:'sentinel',ACTIONS_RUNTIME_TOKEN:'hidden',GITHUB_TOKEN:'hidden'})
 assert.equal(e.DEEPSEEK_API_KEY,'sentinel')
 assert(!JSON.stringify(e).includes('hidden'))
