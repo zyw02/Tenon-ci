@@ -1202,7 +1202,7 @@ def controller_context(changed):
     directory = Path(__file__).resolve().parent
     result = {}
     for name in (".github/workflows/ci.yml", "setup.sh", "checkout.sh",
-                 "source-policy.sh", "entrypoints.sha256", "contracts.sha256"):
+                 "source-policy.sh", "entrypoints.sha256"):
         path = directory / name
         require(path.resolve() == path and path.is_file(), "invalid public controller path")
         result[name] = path.read_text(encoding="utf-8")
