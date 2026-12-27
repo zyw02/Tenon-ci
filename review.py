@@ -538,7 +538,7 @@ class Evidence:
         return {"changed_files": self.changed, "patch": self.patch,
                 "sources": unique_sources(sample)}
 
-    def resolve_read(self, query, room, supplied=None):
+    def resolve_read(self, query, room, supplied=None, *, full=False):
         """Resolve one request against exactly one pinned Git tree. Never guess a different file."""
         if type(query) is not dict or query.keys() != {"version", "path", "anchor"}:
             raise InvalidLookup("fields")
@@ -559,7 +559,7 @@ class Evidence:
         if not lines:
             raise InvalidLookup("empty_file")
         num = next((i for i, line in enumerate(lines, 1) if anchor in line), None)
-        if num is None:
+        if num is None or full:
             # A guessed symbol can be absent even when the path is correct. Supply
             # that exact file only if it fits in full, with no shortened lines.
             # Exact lines in the initial prompt or another read cost no more space.
@@ -568,10 +568,14 @@ class Evidence:
             missing = []
             for i, line in enumerate(lines, 1):
                 numbered = f"{i} {line}"
-                if len(numbered) > 1200:
+                if len(numbered) > 1200 and not full:
                     raise InvalidLookup("anchor_not_found")
                 if numbered not in known:
-                    room -= len(numbered) + 1
+                    # Extended reads count actual JSON bytes, including escaping, and
+                    # send complete lines even where a narrow excerpt had to shorten one.
+                    if len(numbered) > room:
+                        raise InvalidLookup("anchor_not_found")
+                    room -= len(compact(numbered).encode()) if full else len(numbered) + 1
                     if room < 0:
                         raise InvalidLookup("anchor_not_found")
                     missing.append(numbered)
@@ -585,13 +589,15 @@ class Evidence:
             if start + len(text.splitlines()) <= num:
                 start = num
                 text = excerpt(lines, start, num + 170, room)
+            if start + len(text.splitlines()) <= num:
+                raise InvalidLookup("anchor_outside_excerpt")
             if anchor and anchor not in lines[num-1][:1200 - len(str(num)) - 1]:
                 raise InvalidLookup("anchor_outside_excerpt")
             reason = "matched"
         return (dict(version=which, path=name, anchor=anchor),
                 dict(version=which, path=name, lines=text), reason)
 
-    def lookup(self, selections, *, supplied=()):
+    def lookup(self, selections, *, supplied=(), extra_bytes=0):
         """Plan the entire supplemental read locally. Only supplied lines become citable."""
         if type(selections) is not list:
             return [], [], Counter({"fields": 1})
@@ -603,6 +609,7 @@ class Evidence:
             selections = selections[:MAX_READS]
         budget = MAX_CONTEXT
         deferred = []
+        unfilled = []
         known = {}
 
         def remember(entry):
@@ -619,6 +626,9 @@ class Evidence:
             except InvalidLookup as error:
                 if error.reason == "anchor_not_found" and not retry:
                     deferred.append(query)
+                    return
+                if extra_bytes and error.reason in ("anchor_not_found", "anchor_outside_excerpt"):
+                    unfilled.append((query, error.reason))
                     return
                 counts[error.reason] += 1
                 return
@@ -639,6 +649,31 @@ class Evidence:
         # after every exact read has had a chance. This never calls the model.
         for query in deferred:
             collect(query, budget, retry=True)
+        if unfilled:
+            # First honor every narrow read. Only a complete pinned file can
+            # stand in for a missing literal. Do not spend another model turn.
+            room = extra_bytes - len(compact(data).encode())
+            loaded = 0
+            for query, reason in unfilled:
+                try:
+                    request, source, _ = self.resolve_read(query, max(0, room), known, full=True)
+                except InvalidLookup:
+                    counts[reason] += 1
+                    continue
+                if source["lines"]:
+                    size = len(compact(source).encode()) + 1
+                    if size > room:
+                        counts[reason] += 1
+                        continue
+                    data.append(source)
+                    remember(source)
+                    room -= size
+                    loaded += size
+                if request not in requests:
+                    requests.append(request)
+                counts["whole_file"] += 1
+            print("Review read budget " + compact(dict(available=extra_bytes, extra=loaded,
+                  candidates=len(unfilled))), flush=True)
         return requests, data, counts
 
     def cite_sources(self, data):
@@ -862,6 +897,21 @@ class Budget:
         # For follow-ups, the model's last measured prompt already includes the full PR.
         length, measured = self.prompts.get(batch, (0, 1024))
         return min(CONTEXT_WINDOW, measured + (max(0, size - length) + 1) // 2)
+
+    def source_room(self, batch):
+        """Use the last measured prompt, preserving output and follow-up metadata space."""
+        if batch not in self.prompts:
+            return 0
+        size, tokens = self.prompts[batch]
+        # Use no more than estimate()'s two bytes/token, and scale down for
+        # dense input. Even if every byte becomes a token, leave room for the
+        # provider's smaller reservation, without shrinking the usual request.
+        ratio = max(1, min(2, size // max(tokens, 1)))
+        window = CONTEXT_WINDOW - tokens
+        remaining = min(ratio * (window - min(self.outputs, REPORT_TOKENS)),
+                        window - min(self.outputs, DEFAULT_THINKING_TOKENS),
+                        self.inputs - tokens, MAX_MATERIAL - size)
+        return max(0, remaining - 8192 - 2048 * MAX_READS)
 
     def allow(self, estimate, requested):
         require(self.calls < 2 * MAX_BATCHES + 2 and self.inputs >= estimate and self.outputs > 0,
@@ -1145,7 +1195,9 @@ def request_turn(ev, role, material, schema, history, batch, budget):
                 if history or correction:
                     print("Review lookup " + compact(dict(batch=batch, reasons={"repeated":1})), flush=True)
                     raise InvalidLookup("repeated")
-                requests, data, counts = ev.lookup(row["files"], supplied=material["sources"])
+                given = material["sources"] + material.get("command_windows", [])
+                requests, data, counts = ev.lookup(row["files"], supplied=given,
+                                                   extra_bytes=budget.source_room(batch))
                 budget.usage["lookups"] += 1
                 budget.usage["lookup_counts"] = dict(Counter(budget.usage["lookup_counts"]) + counts)
                 return {"files":requests}, material, (data, counts)

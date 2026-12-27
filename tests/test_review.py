@@ -513,7 +513,7 @@ class ConversationTests(unittest.TestCase):
         self.assertLessEqual(sum(len(s["lines"]) for s in extra),r.MAX_CONTEXT)
         self.assertIn("2100 fn other", str(extra))
 
-    def test_no_file_fallback_if_text_would_be_truncated_or_empty(self):
+    def test_no_file_fallback_if_text_would_be_truncated_or_empty_without_headroom(self):
         for blob in ["a"*1500+"\n", "long source\n"*7000, ""]:
             with self.subTest(size=len(blob)):
                 (self.root/"case.rs").write_text(blob)
@@ -521,11 +521,66 @@ class ConversationTests(unittest.TestCase):
                 (self.root/self.path).write_text(f"fn entry{len(blob)}() {{}}\n")
                 self.head = self.commit()
                 query = {"files":[{"version":"head","path":"case.rs","anchor":"not-here"}]}
-                info = self.review(reply(query),reply(report([self.path],"uncertain")))
+                info = self.review(reply(query,inputs=r.CONTEXT_WINDOW-r.REPORT_TOKENS),
+                                   reply(report([self.path],"uncertain")))
                 self.assertNotIn("case.rs",info["files_read"])
                 reason = "anchor_not_found" if blob else "empty_file"
                 self.assertEqual(info["usage"]["lookup_counts"], {reason:1})
                 self.assertEqual(json.loads(self.payloads()[-1]["messages"][-1]["content"])["additional_sources"],[])
+
+    def test_twelve_matches_and_two_large_missing_literals_fit_the_same_followup(self):
+        query = []
+        for i in range(12):
+            path = f"helper{i}.rs"
+            (self.root/path).write_text("fn helper() {}\n"*1100)
+            query.append(dict(version="head",path=path,anchor="fn helper"))
+        full = {"large.rs":"fn location() {}\n"*6800, "wide.rs":"// "+"非"+"a"*1620+"\nfn other() {}\n"}
+        for name, body in full.items():
+            (self.root/name).write_text(body)
+            query.insert(0, dict(version="head",path=name,anchor="not_a_literal"))
+        self.base = self.commit()
+        (self.root/self.path).write_text("fn altered() {}\n")
+        self.head = self.commit()
+        answer = report([self.path])
+        answer["evidence"].append({**citation("large.rs"),"line":6800})
+        result = self.review(reply({"files":query},inputs=164512),reply(answer))
+        self.assertEqual(result["usage"]["lookup_counts"],{"matched":12,"whole_file":2})
+        self.assertEqual(result["usage"]["responses"],2)
+        self.assertIn("Review read budget", self.out.getvalue())
+        rows = json.loads(self.payloads()[-1]["messages"][-1]["content"])["additional_sources"]
+        for name, body in full.items():
+            seen = [row["lines"] for row in rows if row["path"] == name]
+            self.assertEqual(seen,["\n".join(f"{n} {line}" for n,line in enumerate(body.splitlines(),1))])
+
+    def test_utf8_and_escaping_count_towards_total_extension_and_never_grant_partial_credit(self):
+        ev = r.Evidence(self.base,self.head)
+        line = '测"\\'*1500
+        ev.files["head","case.rs"] = [line]
+        q = {"version":"head","path":"case.rs","anchor":"absent"}
+        self.assertEqual(ev.lookup([q], extra_bytes=len(line)+100)[2],{"anchor_not_found":1})
+        _, sources, counts = ev.lookup([q,q], extra_bytes=12000)
+        self.assertEqual(counts, {"whole_file":2})
+        self.assertEqual(len(sources),1)
+        self.assertEqual(sources[0]["lines"],"1 "+line)
+        self.assertLessEqual(len(r.compact(sources).encode()),12000)
+        self.assertEqual(ev.lookup([{**q, "path":"not-present.rs"}],extra_bytes=200000)[2],
+                         {"path_not_in_tree":1})
+
+    def test_extended_reads_never_consume_output_reserve_or_unmeasured_space(self):
+        b = r.Budget()
+        self.assertEqual(b.source_room("1"),0)
+        b.prompts["1"] = (555843,164512)
+        self.assertGreater(b.source_room("1"),550000)
+        self.assertLess(b.source_room("1")+164512+r.DEFAULT_THINKING_TOKENS, r.CONTEXT_WINDOW)
+        self.assertLess(b.estimate("1",555843+b.source_room("1"))+r.REPORT_TOKENS,r.CONTEXT_WINDOW)
+        b.prompts["dense"] = (175000,164512)
+        self.assertLess(b.source_room("dense")+164512+r.REPORT_TOKENS,r.CONTEXT_WINDOW)
+        self.assertEqual(b.source_room("joint"),0)
+        b.inputs = 164512
+        self.assertEqual(b.source_room("1"),0)
+        b.inputs = r.MAX_PROMPT_TOTAL
+        b.prompts["1"] = (r.MAX_MATERIAL-32,100)
+        self.assertEqual(b.source_room("1"),0)
 
     def test_whole_file_counts_only_exact_new_lines_of_the_same_file_and_revision(self):
         ev = r.Evidence(self.base, self.head)
