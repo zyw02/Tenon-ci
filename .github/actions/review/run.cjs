@@ -1,0 +1,116 @@
+// The reviewer has no Actions runtime credentials. The diagnostic publisher has no model key.
+// It sees only a small, fixed vocabulary and non-negative integer counters on a separate pipe.
+'use strict'
+const {spawn, execFile} = require('node:child_process')
+const {createHash} = require('node:crypto')
+const fs = require('node:fs')
+const path = require('node:path')
+const {createInterface} = require('node:readline')
+const {promisify} = require('node:util')
+
+const phases = new Set(('account preparing request waiting buffered thinking writing received response ' +
+  'http lookup retry validating verified failed').split(' '))
+const keys = new Set(('request turn joint changed examined requests input_bytes max_tokens chunks ' +
+  'reasoning_bytes answer_bytes first_ms status prompt_tokens completion_tokens reasoning_tokens ' +
+  'elapsed_ms cache_hit stopped truncated retries requested resolved matched whole_file fields ' +
+  'version path_not_in_tree anchor_not_found anchor_too_long anchor_outside_excerpt unreadable ' +
+  'empty_file invalid_count over_limit repeated timeout interrupted invalid_stream invalid_lookup ' +
+  'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error').split(' '))
+
+function parse(line) {
+  if (line.length > 2048) return
+  let obj
+  try { obj = JSON.parse(line) } catch { return }
+  if (!phases.has(obj?.phase)) return
+  for (const [key, value] of Object.entries(obj)) {
+    if (key !== 'phase' && (!keys.has(key) || !Number.isSafeInteger(value) || value < 0)) return
+  }
+  return obj
+}
+
+// Same audited entry point as the decision upload below. No npm install, API write scope
+// or access to a runner's internal paths. Refuse any bytes other than the pinned distribution.
+const release = 'cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+const digest = 'c0e58b240360573e6d6c82ea1bb22deff4f85883e00211a52bd27822c3a22617'
+async function uploader(dir) {
+  const url = 'https://raw.githubusercontent.com/actions/upload-artifact/' + release + '/dist/upload/index.js'
+  const res = await fetch(url, {redirect: 'error', signal: AbortSignal.timeout(12000)})
+  if (!res.ok) throw Error('Unavailable')
+  const code = Buffer.from(await res.arrayBuffer())
+  if (createHash('sha256').update(code).digest('hex') !== digest) throw Error('Digest mismatch')
+  const file = path.join(dir, 'upload.mjs')
+  fs.writeFileSync(file, code, {flag:'wx', mode:0o600})
+  return file
+}
+
+function reviewerEnv(env) {
+  const keep = ['PATH','HOME','LANG','PR','BASE','HEAD_SHA','PLAN','PROOF','CORRELATION',
+    'GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','DEEPSEEK_API_KEY']
+  return {REVIEW_PROGRESS:'1', ...Object.fromEntries(keep.map(k => [k,env[k]]))}
+}
+
+async function main() {
+  const env = reviewerEnv(process.env)
+  delete process.env.DEEPSEEK_API_KEY
+  const run = env.GITHUB_RUN_ID, attempt = env.GITHUB_RUN_ATTEMPT
+  const child = spawn('python3', ['-IB','review.py','assess'], {
+    env, stdio:['ignore','inherit','inherit','pipe']})
+  const finished = new Promise(resolve => {
+    child.once('error', () => resolve(1))
+    child.once('close', code => resolve(code ?? 1))
+  })
+  const start = Date.now()
+  const trace = {schema:1, run, attempt, events:[]}
+  let last = 0, published = 0, busy, dir, tool, lastPhase
+  try {
+    dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'review-progress-'))
+    // The official action requires an existing command file. Isolate its outputs
+    // from both the review's step and the later decision upload.
+    fs.writeFileSync(path.join(dir,'outputs'), '', {flag:'wx', mode:0o600})
+    tool = uploader(dir).catch(() => null)
+  } catch { /* live stdout still works */ }
+  // The diagnostic artifact cannot match a review-<id>-<attempt> decision.
+  async function publish(final) {
+    const file = await tool
+    if (!file) throw Error('Progress unavailable')
+    const snapshot = path.join(dir, 'progress.json')
+    const payload = JSON.stringify({...trace, sampled_at:Date.now(), final})
+    fs.writeFileSync(snapshot, payload, {mode:0o600})
+    await promisify(execFile)(process.execPath, [file], {cwd:dir, timeout:12000,
+      env:{...process.env, GITHUB_OUTPUT:path.join(dir,'outputs'), INPUT_PATH:snapshot,
+        INPUT_NAME:'progress-'+run+'-'+attempt, INPUT_OVERWRITE:'true', INPUT_ARCHIVE:'true',
+        'INPUT_IF-NO-FILES-FOUND':'error', 'INPUT_COMPRESSION-LEVEL':'6',
+        'INPUT_INCLUDE-HIDDEN-FILES':'false', 'INPUT_RETENTION-DAYS':'7'}})
+  }
+  function send(final=false) {
+    if (busy || !trace.events.length) return
+    last = Date.now()
+    lastPhase = trace.events.at(-1).phase
+    busy = publish(final).then(() => { published++ }).catch(error => {
+      // Neither action logs nor exception bodies belong in a public review.
+      const reason = error?.killed ? 'timeout' : Number.isInteger(error?.code) ? 'upload' : 'setup'
+      console.log('Progress snapshot unavailable ('+reason+'). The review and its checks continue.')
+    }).finally(() => {busy = undefined})
+  }
+  createInterface({input:child.stdio[3]}).on('line', line => {
+    const row = parse(line)
+    if (!row) return
+    trace.events.push({...row, at:Date.now()})
+    if (trace.events.length > 420) trace.events.shift()
+    if (row.phase === 'waiting' && !last) send()
+  })
+  const timer = setInterval(() => {
+    const changed = lastPhase !== trace.events.at(-1)?.phase
+    if (Date.now()-last >= (changed ? 10000 : 60000)) send()
+  }, 2000)
+  const code = await finished
+  clearInterval(timer)
+  // Always propagate the Python exit code, even on malformed replies or network interruptions.
+  process.exitCode = code
+  await busy
+  send(true)
+  await busy
+  console.log('Progress snapshots published: '+published+'; review wall time (s): '+Math.round((Date.now()-start)/1000))
+}
+module.exports = {parse, reviewerEnv}
+if (require.main === module) main().catch(() => { process.exitCode=1 })
