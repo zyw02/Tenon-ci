@@ -177,6 +177,41 @@ class Stream(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"unconfirmed thinking"):
                 r.ask("judge",{},r.REPORT,None)
 
+    def test_progress_setup_falls_back_only_on_transport_failure(self):
+        code="""
+const assert=require('node:assert/strict')
+const {uploader}=require('./.github/actions/review/run.cjs')
+const fs=require('node:fs')
+const dir=fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'test-progress-'))
+async function test() {
+  let calls=[]
+  const pin='cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+  global.fetch=async (url,opts)=>{
+    calls.push(url)
+    assert.deepEqual(opts.headers,{accept:'application/vnd.github.raw+json'})
+    assert.equal(opts.redirect,'error')
+    if (calls.length===1) throw Error('timeout')
+    return new Response('wrong bytes')
+  }
+  await assert.rejects(uploader(dir),/Digest mismatch/)
+  assert.deepEqual(calls,[
+    'https://raw.githubusercontent.com/actions/upload-artifact/'+pin+'/dist/upload/index.js',
+    'https://api.github.com/repos/actions/upload-artifact/contents/dist/upload/index.js?ref='+pin,
+  ])
+  calls=[]
+  global.fetch=async (url)=>{calls.push(url);return new Response('untrusted')}
+  await assert.rejects(uploader(dir),/Digest mismatch/)
+  assert.equal(calls.length,1)
+  calls=[]
+  global.fetch=async (url)=>{calls.push(url);return new Response(null,{status:503})}
+  await assert.rejects(uploader(dir),/Unavailable/)
+  assert.equal(calls.length,2)
+  assert.deepEqual(fs.readdirSync(dir),[])
+}
+test().finally(()=>fs.rmdirSync(dir)).catch(e=>{console.error(e);process.exitCode=1})
+"""
+        subprocess.run(["node","-e",code],cwd=ROOT,check=True,capture_output=True)
+
     def test_publisher_rejects_non_metrics_and_separates_processes(self):
         code="""
 const assert=require('node:assert/strict')

@@ -34,14 +34,30 @@ function parse(line) {
 const release = 'cf430e030ddbb5b0abf93d22962f4752f3646cd9'
 const digest = 'c0e58b240360573e6d6c82ea1bb22deff4f85883e00211a52bd27822c3a22617'
 async function uploader(dir) {
-  const url = 'https://raw.githubusercontent.com/actions/upload-artifact/' + release + '/dist/upload/index.js'
-  const res = await fetch(url, {redirect: 'error', signal: AbortSignal.timeout(12000)})
-  if (!res.ok) throw Error('Unavailable')
-  const code = Buffer.from(await res.arrayBuffer())
-  if (createHash('sha256').update(code).digest('hex') !== digest) throw Error('Digest mismatch')
-  const file = path.join(dir, 'upload.mjs')
-  fs.writeFileSync(file, code, {flag:'wx', mode:0o600})
-  return file
+  // A transient setup error used to disable all snapshots for this job.
+  // Both public routes retrieve the same pinned file without credentials.
+  const urls = [
+    'https://raw.githubusercontent.com/actions/upload-artifact/' + release + '/dist/upload/index.js',
+    'https://api.github.com/repos/actions/upload-artifact/contents/dist/upload/index.js?ref=' + release,
+  ]
+  for (const url of urls) {
+    let code
+    try {
+      const res = await fetch(url, {redirect:'error', signal:AbortSignal.timeout(6000),
+        headers:{accept:'application/vnd.github.raw+json'}})
+      if (!res.ok) {
+        await res.body?.cancel()
+        continue
+      }
+      code = Buffer.from(await res.arrayBuffer())
+    } catch { continue }
+    // Reject modified bytes immediately. A second download must not hide a mismatch.
+    if (createHash('sha256').update(code).digest('hex') !== digest) throw Error('Digest mismatch')
+    const file = path.join(dir, 'upload.mjs')
+    fs.writeFileSync(file, code, {flag:'wx', mode:0o600})
+    return file
+  }
+  throw Error('Unavailable')
 }
 
 function reviewerEnv(env) {
@@ -113,5 +129,5 @@ async function main() {
   await busy
   console.log('Progress snapshots published: '+published+'; review wall time (s): '+Math.round((Date.now()-start)/1000))
 }
-module.exports = {parse, reviewerEnv}
+module.exports = {parse, reviewerEnv, uploader}
 if (require.main === module) main().catch(() => { process.exitCode=1 })
