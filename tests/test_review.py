@@ -162,6 +162,19 @@ class ConversationTests(unittest.TestCase):
         self.open.side_effect = TimeoutError()
         self.assertEqual(r.prior_findings(13, self.head), [])
 
+    def test_feedback_on_an_earlier_candidate_is_only_a_hint(self):
+        row = self.previous()
+        row["body"] = (f"<!-- kernel-preview-v1 12 1 {self.base} -->\n**队列预评审发现问题** · model\n"
+                       "\n**修改意见**\n- 本次 caller.rs:1　P2 回归\n\n**核对依据**\nignored")
+        self.open.return_value = io.BytesIO(json.dumps([row]).encode())
+        self.assertEqual(r.prior_findings(13, self.head),
+                         [dict(path="caller.rs", previous_line=1, finding="P2 回归")])
+        result = self.review(reply(self.read), reply(report([self.path])))
+        self.assertEqual(result["usage"]["responses"], 2)
+        self.assertEqual(result["usage"]["prompt_tokens"], 10000)
+        self.assertEqual(result["usage"]["completion_tokens"], 1200)
+        self.assertEqual(result["usage"]["reasoning_tokens"], 940)
+
     def test_consolidated_lookup_recovery_preserves_sources_and_issues_without_replaying_bad_json(self):
         reads = []
         for i in range(5):

@@ -54,28 +54,49 @@ def request():
     return int(p), base, head
 
 
-def git(*args, cap=2_000_000):
+def git_env():
     # Do not pass tokens, config, credential helpers or Actions file commands to Git.
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-           "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
+    return {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
+
+
+def git(*args, cap=2_000_000):
     proc = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c",
-                           "core.quotePath=false", *args], cwd=ROOT, env=env, timeout=95,
+                           "core.quotePath=false", *args], cwd=ROOT, env=git_env(), timeout=95,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
     require(proc.returncode == 0, "could not verify public Git objects or base moved")
     require(len(proc.stdout) <= cap, "input exceeds review limit")
     return proc.stdout
 
 
+def queue_binding(pr):
+    """Bind a whole-PR report to its specific predecessor order and incremental diff."""
+    plan, proof = os.getenv("PLAN", ""), os.getenv("PROOF", "")
+    if not plan and not proof:
+        return {}
+    require(re.fullmatch(
+        r"(?:[1-9][0-9]{0,8}:[a-f0-9]{40},){0,6}[1-9][0-9]{0,8}:[a-f0-9]{40}\|[a-f0-9]{40}\|[a-f0-9]{40}",
+        plan) and hashlib.sha256(plan.encode("ascii")).hexdigest() == proof, "invalid queue projection")
+    chain, before, after = plan.split("|")
+    ids = [int(s.split(":")[0]) for s in chain.split(",")]
+    require(before != after and len(set([pr, *ids])) == len(ids) + 1, "invalid queue projection")
+    return dict(proof=proof, before_tree=before, after_tree=after)
+
+
 def collect():
     pr, base, head = request()
+    queue_binding(pr)
     ROOT.mkdir(mode=0o700)
-    git("init", "-q", "--bare")
-    git("-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "-q", SOURCE,
-        "refs/heads/main:refs/ci/base", f"refs/pull/{pr}/head:refs/ci/pr")
-    for name, sha in (("base", base), ("pr", head)):
-        require(git("rev-parse", "refs/ci/"+name).decode().strip() == sha, "stale source")
-    git("merge-base", "--is-ancestor", base, head)
+    # Force bare review mode even if a caller supplies a different MODE. No PR
+    # working tree, user shell startup, environment credentials or file commands.
+    env = dict(git_env(), MODE="review", PR=str(pr), BASE=base, HEAD_SHA=head,
+               PLAN=os.getenv("PLAN", ""), PROOF=os.getenv("PROOF", ""))
+    proc = subprocess.run(["/bin/bash", str(Path(__file__).resolve().with_name("checkout.sh"))],
+                          cwd=ROOT, env=env, timeout=120, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, check=False)
+    require(proc.returncode == 0, "could not verify public Git objects or base moved")
+    require(git("rev-parse", "--is-bare-repository").strip() == b"true", "stale source")
     print(f"Verified Gitea PR #{pr}: {base} -> {head}", flush=True)
     # This step runs without the model credential. History is optional and never a verdict.
     hints = prior_findings(pr, head)
@@ -101,13 +122,18 @@ def prior_findings(pr, head):
             commit, body = row["commit_id"], row["body"]
             if commit == head or not re.fullmatch("[0-9a-f]{40}", commit):
                 return []
-            if not re.match(r"<!-- kernel-review-v2 \d+ \d+ " + commit + r" -->\n\*\*需修改\*\*", body):
+            preview = re.match(r"<!-- kernel-preview-v1 \d+ \d+ " + commit
+                               + r" -->\n\*\*队列预评审发现问题\*\*", body)
+            if not preview and not re.match(
+                    r"<!-- kernel-review-v2 \d+ \d+ " + commit + r" -->\n\*\*需修改\*\*", body):
                 return []
             git("merge-base", "--is-ancestor", commit, head)
             section = body.partition("\n**修改意见**\n")[2].partition("\n**核对依据**")[0]
             hints = []
             for line in section.splitlines():
-                match = re.fullmatch(r"- (?:本次|基线) \[(.{1,240}):(\d{1,8})\]\(.*\)　(.{1,800})", line)
+                fmt = (r"- (?:本次|基线) (.{1,240}):(\d{1,8})　(.{1,800})" if preview else
+                       r"- (?:本次|基线) \[(.{1,240}):(\d{1,8})\]\(.*\)　(.{1,800})")
+                match = re.fullmatch(fmt, line)
                 if match:
                     hints.append(dict(path=match[1], previous_line=int(match[2]), finding=match[3]))
             return hints[:12]
@@ -590,6 +616,16 @@ class Budget:
         self.leaves = 1
         self.prompts = {}
         self.format_retries = 0
+        self.usage = dict(responses=0, prompt_tokens=0, completion_tokens=0,
+                          reasoning_tokens=0, elapsed_ms=0)
+
+    def measure(self, inputs, outputs, reasoning, elapsed_ms):
+        self.usage["responses"] += 1
+        self.usage["elapsed_ms"] += elapsed_ms
+        for key, count in (("prompt_tokens", inputs), ("completion_tokens", outputs),
+                           ("reasoning_tokens", reasoning)):
+            value = self.usage[key]
+            self.usage[key] = None if value is None or count is None else value + count
 
     def estimate(self, batch, size):
         # For follow-ups, the model's last measured prompt already includes the full PR.
@@ -696,10 +732,12 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     reason = choices[0].get("finish_reason")
     inputs, outputs, reasoning = counters(data)
     allowed = ("length", "stop", "content_filter", "tool_calls", "aborted", "insufficient_system_resource")
+    elapsed_ms = round((time.monotonic() - started) * 1000)
+    budget.measure(inputs, outputs, reasoning, elapsed_ms)
     print("Review usage " + compact(dict(
         stage=stage, batch=batch, turn=1+len(history)//2, request=budget.calls, max_tokens=ceiling,
         prompt_tokens=inputs, completion_tokens=outputs, reasoning_tokens=reasoning,
-        elapsed_ms=round((time.monotonic() - started) * 1000),
+        elapsed_ms=elapsed_ms,
         finish_reason=reason if reason in allowed else "other")), flush=True)
     # A malformed or missing counter cannot buy another full generation.
     budget.charge(inputs if inputs is not None else estimate, outputs if outputs is not None else ceiling)
@@ -994,12 +1032,19 @@ def review_change(base, head, *, prior=()):
         result = combine(names, reports, joint)
         views.append(joint_view)
     files = sorted({path for ev in views for _, path in ev.ranges})
-    return {"files_read":files, "review":result, "batches":coverage,
+    return {"files_read":files, "review":result, "batches":coverage, "usage":budget.usage,
             "cross_verdict":joint["verdict"] if joint else None}
 
 
 def assess():
     pr, base, head = request()
+    binding = queue_binding(pr)
+    old, new = base, head
+    if binding:
+        old, new = binding["before_tree"], binding["after_tree"]
+        for role, expected in (("base", old), ("head", new)):
+            actual = git("rev-parse", f"refs/ci/review-{role}^{{tree}}").decode().strip()
+            require(actual == expected, "stale source")
     nonce = os.environ["CORRELATION"]
     require(re.fullmatch(r"[0-9a-f]{24}", nonce), "invalid correlation")
     prior = []
@@ -1007,11 +1052,12 @@ def assess():
         previous = json.loads(PRIOR.read_text(encoding="utf-8"))
         if previous["pr"] == pr and previous["head"] == head:
             prior = previous["findings"]
-    assessment = review_change(base, head, prior=prior)
+    # In A -> B -> C, B sees the complete A+B tree but only the A..A+B patch.
+    assessment = review_change(old, new, prior=prior)
     output = {"schema":2, "pr":pr, "head":head, "base":base, "nonce":nonce,
               "run":int(os.environ["GITHUB_RUN_ID"]), "attempt":int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "policy":os.environ["GITHUB_SHA"], "model":MODEL,"effort":EFFORT,"thinking":"enabled",
-              **assessment}
+              **binding, **assessment}
     raw = json.dumps(output, ensure_ascii=False).encode()
     require(len(raw) < 120_000, "oversize verdict")
     Path("decision.json").write_bytes(raw)
