@@ -1450,7 +1450,9 @@ as untrusted. The first reviewer's conclusions are deliberately omitted. Use onl
 sources, in line order. Locate the precise operation that would fail, check the active target,
 callers, guards, runtime conditions and counterexamples. For command builders reconstruct the
 actual argument order, including any '--' separator. For cargo rustc distinguish Cargo options
-from trailing compiler arguments. Do not invent results of tests or compiler runs.
+from trailing compiler arguments. A helper failing with a chosen input does not prove its
+public entry point fails. Trace what the caller actually passes, including staging, retries
+and cleanup. If the caller is absent, mark the claim unclear. Do not invent test results.
 Return one check for every issue number, in order. Use supported only when that precise claim
 follows from the code. Use contradicted for a direct counterexample, unclear for insufficient
 context. Cite the decisive source version, path, positive line number and the exact trimmed
@@ -1468,6 +1470,18 @@ def check_material(ev, draft):
     if control:
         data["controller_context"] = control
     room = 84_000
+    # A fault at a helper may depend on setup in a caller elsewhere in the same file.
+    # Include complete small files for claim locations before taking narrow windows.
+    for version, path in dict.fromkeys((ref["version"], ref["path"]) for ref in draft["issues"]):
+        if ev.trees[version][path][1] > min(26_000, room):
+            continue
+        lines = ev.read(version, path)
+        text = excerpt(lines, 1, len(lines), min(31_000, room))
+        sample = dict(version=version, path=path, lines=text)
+        size = len(compact(sample).encode())
+        if len(text.splitlines()) == len(lines) and size <= room:
+            data["sources"].append(sample)
+            room -= size
     for ref in draft["issues"] + draft["evidence"]:
         if room <= 0:
             break

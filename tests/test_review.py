@@ -1079,6 +1079,15 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(b.estimate("1", 806000), 106000)
         self.assertNotEqual(b.estimate("10", 806000), 106000)
 
+    def test_corroboration_gets_same_file_public_caller_outside_the_claim_window(self):
+        path = self.root / self.path
+        path.write_text("fn helper() {}\n" + "\n" * 180 + "pub fn prepare() { helper(); }\n")
+        self.head = self.commit()
+        ev = r.Evidence(self.base, self.head)
+        material = r.check_material(ev, report([self.path], "block"))
+        self.assertTrue(any("pub fn prepare() { helper(); }" in row["lines"]
+                            for row in material["sources"] if row["path"] == self.path))
+
     def test_typo_in_coverage_reviews_only_the_missing_file(self):
         (self.root/"proof_mutations.py").write_text("print('marker')\n")
         self.head = self.commit()
