@@ -98,11 +98,12 @@ class ConversationTests(unittest.TestCase):
             self.addCleanup(tmp.cleanup)
             self.checkpoint_dir = Path(tmp.name)
         if binding is None:
-            binding = {"run": 29, "head": self.head, "base": self.base}
+            binding = {"run": 28 + attempt, "head": self.head, "base": self.base}
         folder = self.checkpoint_dir / f"review-state-29-{attempt}"
         folder.mkdir()
         previous = self.checkpoint_dir / f"review-state-29-{attempt - 1}" / "review-checkpoint.json"
-        return r.Checkpoint(binding, attempt, folder / "review-checkpoint.json", previous)
+        return r.Checkpoint(binding, 1, folder / "review-checkpoint.json", previous,
+                            resume_from=27 + attempt if attempt > 1 else None)
 
     def run_checkpoint(self, checkpoint, *responses):
         self.open.reset_mock()
@@ -159,6 +160,24 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(result["usage"]["requests"], 3)
         self.assertEqual(result["usage"]["lookups"], 1)
 
+    def test_resume_keeps_valid_reads_and_unresolved_constraints_from_mixed_selection(self):
+        from test_stream import THINK, ANSWER, stream
+
+        read = {"files":[None, *self.read["files"], {"version":"invalid","path":"case.rs","anchor":""}]}
+        first = self.checkpoint()
+        with self.assertRaises(r.StreamInterrupted):
+            self.run_checkpoint(first, reply(read), stream(THINK + ANSWER))
+        prior = self.payloads()[-1]
+        follow = json.loads(prior["messages"][-1]["content"])
+        self.assertEqual(follow["unresolved"], {"fields":1,"version":1})
+        self.assertIn("called_from_app", follow["additional_sources"][0]["lines"])
+
+        restored = self.checkpoint(2)
+        with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
+            self.run_checkpoint(restored, reply(report([self.path])))
+        only, = self.payloads()
+        self.assertEqual(only["messages"], prior["messages"])
+
     def test_resume_rejects_wrong_identity_and_missing_attempt(self):
         first = self.checkpoint()
         self.run_checkpoint(first, reply(report([self.path])))
@@ -166,7 +185,19 @@ class ConversationTests(unittest.TestCase):
             self.checkpoint(2, {**first.binding, "head":"different"})
         (self.checkpoint_dir / "review-state-29-2").rmdir()
         with self.assertRaisesRegex(ValueError, "missing review checkpoint"):
-            r.Checkpoint(first.binding, 3, first.output, first.output.parent / "missing.json")
+            r.Checkpoint({**first.binding, "run":31}, 1, first.output,
+                         first.output.parent / "missing.json", resume_from=30)
+
+    def test_cross_run_continuation_reads_only_the_requested_parent_artifact(self):
+        first = self.checkpoint()
+        original = self.run_checkpoint(first, reply(report([self.path])))
+        binding = {**first.binding, "run": 30}
+        second = r.Checkpoint(binding, 1, previous=first.output, resume_from=29)
+        result = self.run_checkpoint(second)
+        self.assertEqual(result, original)
+        self.open.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "invalid review checkpoint"):
+            r.Checkpoint(binding, 1, previous=first.output, resume_from=28)
 
     def test_pr27_split_sized_inputs_can_use_the_full_model_output(self):
         budget = r.Budget()

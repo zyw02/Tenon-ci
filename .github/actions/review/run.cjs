@@ -16,7 +16,7 @@ const keys = new Set(('request turn joint checking changed examined requests inp
   'version path_not_in_tree anchor_not_found anchor_too_long anchor_outside_excerpt unreadable ' +
   'empty_file invalid_count over_limit repeated timeout interrupted eof incomplete_read connection_lost finished ' +
   'invalid_stream invalid_lookup ' +
-  'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error resume_ready token_limit').split(' '))
+  'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error resume_ready token_limit checkpoint_missing checkpoint_invalid').split(' '))
 
 function parse(line) {
   if (line.length > 2048) return
@@ -62,8 +62,14 @@ async function uploader(dir) {
 
 function reviewerEnv(env) {
   const keep = ['PATH','HOME','LANG','PR','BASE','HEAD_SHA','PLAN','PROOF','CORRELATION',
-    'GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','DEEPSEEK_API_KEY']
+    'GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','RESUME_FROM','DEEPSEEK_API_KEY']
   return {REVIEW_PROGRESS:'1', ...Object.fromEntries(keep.map(k => [k,env[k]]))}
+}
+
+function reviewExtension(start, now, attempt, latest) {
+  if (!['thinking','writing'].includes(latest?.phase) || now - latest.at > 45000) return 0
+  const hardLimit = (attempt === '1' ? 110 : 45) * 60 * 1000
+  return Math.max(0, Math.min(5 * 60 * 1000, start + hardLimit - now))
 }
 
 async function main() {
@@ -77,9 +83,15 @@ async function main() {
     child.once('close', code => resolve(code ?? 1))
   })
   const start = Date.now()
-  const deadlineMinutes = attempt === '1' ? 60 : 25
-  const deadline = setTimeout(() => child.kill('SIGTERM'), deadlineMinutes * 60 * 1000)
   const trace = {schema:1, run, attempt, events:[]}
+  const reviewPass = env.RESUME_FROM ? '2' : '1'
+  const deadlineMinutes = reviewPass === '1' ? 60 : 25
+  let deadline = setTimeout(checkDeadline, deadlineMinutes * 60 * 1000)
+  function checkDeadline() {
+    const grace = reviewExtension(start, Date.now(), reviewPass, trace.events.at(-1))
+    if (grace) deadline = setTimeout(checkDeadline, grace)
+    else child.kill('SIGTERM')
+  }
   let last = 0, published = 0, busy, dir, tool, lastPhase
   try {
     dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'review-progress-'))
@@ -132,5 +144,5 @@ async function main() {
   await busy
   console.log('Progress snapshots published: '+published+'; review wall time (s): '+Math.round((Date.now()-start)/1000))
 }
-module.exports = {parse, reviewerEnv, uploader}
+module.exports = {parse, reviewerEnv, uploader, reviewExtension}
 if (require.main === module) main().catch(() => { process.exitCode=1 })
