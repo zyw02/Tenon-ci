@@ -82,6 +82,41 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         self.started = True
 
 
+class TextFrames:
+    """Coalesce adjacent text deltas. Preserve tool calls and usage as discrete SSE events."""
+    def __init__(self, output):
+        self.output = output
+        self.pending = None
+        self.count = 0
+
+    def send(self, item):
+        choices = item["choices"]
+        if len(choices) == 1 and not choices[0].get("finish_reason") and not item.get("usage"):
+            delta = choices[0]["delta"]
+            for field in ("reasoning_content", "content"):
+                if delta.get(field) and not any(v for k, v in delta.items() if k != field):
+                    if self.pending and self.pending["choices"][0]["delta"].get(field):
+                        self.pending["choices"][0]["delta"][field] += delta[field]
+                    else:
+                        self.flush()
+                        self.pending = item
+                    self.count += 1
+                    if self.count >= 256:
+                        self.flush()
+                    return
+        self.flush()
+        self.write(item)
+
+    def flush(self):
+        if self.pending:
+            self.write(self.pending)
+            self.pending = None
+            self.count = 0
+
+    def write(self, item):
+        self.output.write(b"data: " + json.dumps(item, ensure_ascii=False).encode() + b"\n\n")
+
+
 class Session:
     def __init__(self, r, material, budget, batch, role):
         self.r, self.budget, self.batch = r, budget, batch
@@ -162,6 +197,7 @@ Return one plain JSON object following this schema, without fences or commentary
         r, budget = self.r, self.budget
         finish = usage = None
         last, chunks, thought, answer = 0, 0, 0, 0
+        frames = TextFrames(handler.wfile)
         total = 0
         for line in response:
             total += len(line)
@@ -183,9 +219,10 @@ Return one plain JSON object following this schema, without fences or commentary
                         r.progress.send("writing" if answer else "thinking", **ids, chunks=chunks,
                                         reasoning_bytes=thought, answer_bytes=answer)
                         last = time.monotonic()
-            handler.wfile.write(line)
+                frames.send(item)
         else:
             raise ValueError("review stream interrupted")
+        frames.flush()
         elapsed = round((time.monotonic() - start) * 1000)
         inputs, outputs, reasoning, hit, miss = r.counters({"usage":usage})
         budget.settle(self.batch, size, budget.pending[budget.request][0], ceiling,

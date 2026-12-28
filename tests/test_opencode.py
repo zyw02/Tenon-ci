@@ -1,5 +1,6 @@
 """Run the pinned OpenCode CLI against a local DeepSeek protocol fixture."""
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,24 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import review as r
 import opencode_review as oc
+
+
+class FramesTest(unittest.TestCase):
+    def test_text_coalescing_preserves_tool_boundaries(self):
+        output = io.BytesIO()
+        frames = oc.TextFrames(output)
+        for _ in range(5000):
+            frames.send({"choices":[{"delta":{"reasoning_content":"x"}}]})
+        tool = {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}
+        frames.send(tool)
+        frames.send({"choices":[{"delta":{"content":"answer"}}]})
+        frames.flush()
+        rows = [json.loads(row[6:]) for row in output.getvalue().splitlines() if row]
+        self.assertEqual(len(rows), 22)
+        self.assertEqual("".join(row["choices"][0]["delta"]["reasoning_content"]
+                                 for row in rows[:-2]), "x"*5000)
+        self.assertEqual(rows[-2], tool)
+        self.assertEqual(rows[-1]["choices"][0]["delta"]["content"], "answer")
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
