@@ -17,6 +17,53 @@ import opencode_review as oc
 
 
 class FramesTest(unittest.TestCase):
+    def test_restores_each_complete_tool_turn_and_only_that_session(self):
+        session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+        history = [dict(role="user", content="go")]
+        original = [("id-1","id-2"), ("id-1",), ("id-3",)]
+        for turn, ids in enumerate(original):
+            # Calls can be interleaved in the stream, and tools may finish
+            # in a different order. Bind by the turn and the complete ID set.
+            actions = [dict(id=cid, type="function", function=dict(name="read", arguments="{}")) for cid in ids]
+            events = [dict(reasoning_content="fixture-"), dict(reasoning_content=str(turn)),
+                      dict(tool_calls=[dict(index=i,**a) for i,a in reversed(list(enumerate(actions)))])]
+            frames = [dict(model=r.MODEL, choices=[dict(index=0, delta=d)]) for d in events]
+            frames.append(dict(model=r.MODEL, choices=[dict(index=0, delta={},finish_reason="tool_calls")],
+                               usage=dict(prompt_tokens=200, completion_tokens=4)))
+            source = io.BytesIO(("".join("data: "+json.dumps(f)+"\n\n" for f in frames)+"data: [DONE]\n\n").encode())
+            dest = io.BytesIO()
+            ceiling = session.budget.allow(200, 100)
+            session.stream(source,SimpleNamespace(wfile=dest),{},500,ceiling,oc.time.monotonic())
+            self.assertNotIn(b"fixture-",dest.getvalue())
+            self.assertNotIn(b"reasoning_content",dest.getvalue())
+            history.append(dict(role="assistant", tool_calls=actions, reasoning_content=""))
+            history.extend(dict(role="tool", tool_call_id=cid, content="done") for cid in reversed(ids))
+            restored = session.history(history)
+            self.assertEqual([m["reasoning_content"] for m in restored if m["role"]=="assistant"],
+                             [f"fixture-{n}" for n in range(turn+1)])
+            self.assertNotIn("fixture-",str(history))
+        for variant in (history[:-1],history+[dict(role="user")],
+                        history[:-1]+[dict(role="tool", tool_call_id="wrong")],
+                        history[:1]+[history[-2]]+history[2:]):
+            with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
+                session.history(variant)
+        other = oc.Session(r, {}, r.Budget(), "check", r.CHECK_ROLE, checking=True)
+        with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
+            other.history(history)
+        self.assertEqual(other.history(history[:1]),[])
+
+    def test_stuck_loop_requires_no_new_operation_across_all_prior_turns(self):
+        def read(args):
+            return {"function":{"name":"read","arguments":json.dumps(args)}}
+        a = read({"filePath":"head/code.rs","offset":1})
+        b = read({"filePath":"head/lib.rs"})
+        c = read({"offset":1,"filePath":"head/code.rs"})
+        d = read({"filePath":"head/code.rs","offset":100})
+        self.assertFalse(oc.repeated_queries([[a]]))
+        self.assertTrue(oc.repeated_queries([[a],[b],[c]]))
+        self.assertTrue(oc.repeated_queries([[a],[b],[c,b]]))
+        self.assertFalse(oc.repeated_queries([[a],[b],[c,d]]))
+
     def test_compact_correction_does_not_reuse_large_diff_estimate(self):
         budget = r.Budget()
         budget.prompts["1"] = (1_330_000, 378000)
@@ -123,6 +170,7 @@ class FramesTest(unittest.TestCase):
             session.stream(src, SimpleNamespace(wfile=dest), {}, 100, 100, 0)
         self.assertFalse(caught.exception.retryable)
         self.assertNotIn(b"data:", dest.getvalue())
+        self.assertEqual(session.contexts, [])
 
     def test_text_coalescing_preserves_tool_boundaries(self):
         output = io.BytesIO()
@@ -142,6 +190,10 @@ class FramesTest(unittest.TestCase):
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.unexpected_gets += 1
+        self.send_error(403)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append(body)
@@ -180,6 +232,7 @@ class OpenCodeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(r, "ROOT", Path(folder)), \
                 http.server.HTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.calls = []
+            server.unexpected_gets = 0
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.addCleanup(server.shutdown)
             r.git("init", "-q")
@@ -202,12 +255,24 @@ class OpenCodeTest(unittest.TestCase):
                 self.assertFalse((Path(source) / "head/opencode.json").exists())
                 self.assertFalse((Path(source) / "head/link").is_symlink())
             evidence = r.Evidence(*commits)
-            with patch.object(r, "ENDPOINT", f"http://127.0.0.1:{server.server_port}/chat/completions"), \
+            # Check the actual pinned CLI, including any background npm work.
+            launch = oc.subprocess.run
+            def observe(argv, **kwargs):
+                if argv[0] == binary:
+                    env = kwargs["env"]
+                    self.assertNotIn("DEEPSEEK_API_KEY", env)
+                    self.assertEqual(env.get("npm_config_offline"), "true")
+                    env["npm_config_registry"] = f"http://127.0.0.1:{server.server_port}/"
+                return launch(argv, **kwargs)
+
+            with patch.object(oc.subprocess, "run", side_effect=observe), \
+                    patch.object(r, "ENDPOINT", f"http://127.0.0.1:{server.server_port}/chat/completions"), \
                     patch.dict(os.environ, DEEPSEEK_API_KEY="fixture-token-for-testing"):
                 budget = r.Budget()
                 budget.calls = 2*r.MAX_BATCHES - 2
                 row = oc.run(r, evidence, evidence.initial(), budget, "1", r.JUDGE, binary)
             evidence.verify(row)
+            self.assertEqual(server.unexpected_gets, 0)
             self.assertIn((1, 1), evidence.ranges["head", "caller.rs"])
             self.assertEqual(budget.calls, 2*r.MAX_BATCHES)
             self.assertEqual(budget.usage["prompt_tokens"], 800)
@@ -215,9 +280,10 @@ class OpenCodeTest(unittest.TestCase):
             self.assertEqual(first["reasoning_effort"], "low")
             self.assertEqual(first["thinking"], {"type":"enabled"})
             self.assertEqual({tool["function"]["name"] for tool in first["tools"]}, {"read","grep","glob"})
-            self.assertNotIn("tools", second)
+            self.assertEqual(first["tools"], second["tools"])
+            self.assertEqual(second["tool_choice"], "none")
             self.assertIn("caller.rs pinned evidence", str(second["messages"][-2]))
-            self.assertIn("reasoning_content", second["messages"][-3])
+            self.assertEqual(second["messages"][-3]["reasoning_content"], "fixture")
             self.assertIn(r.FINAL_ONLY, second["messages"][-1]["content"])
             # Exercise the same high-level entry point used by the runner,
             # including the real CLI, report and checkpoint bindings.
@@ -230,6 +296,8 @@ class OpenCodeTest(unittest.TestCase):
                 self.assertEqual(report["review"]["verdict"], "pass")
                 self.assertEqual(report["review"]["inspected"], ["code.rs"])
                 self.assertEqual(report["usage"]["requests"], 2)
+                self.assertEqual(server.calls[1]["messages"][-2]["reasoning_content"], "fixture")
+                self.assertNotIn("reasoning_content", str(checkpoint.state))
                 self.assertIn("1", checkpoint.state["reports"])
                 self.assertFalse(checkpoint.state["drafts"])
                 # The independent checker gets only the claims and numbered
@@ -250,4 +318,5 @@ class OpenCodeTest(unittest.TestCase):
                 self.assertNotIn("pinned evidence",server.calls[0]["messages"][0]["content"])
                 self.assertNotIn("caller.rs pinned evidence",str(server.calls[0]))
                 self.assertIn("caller.rs pinned evidence",str(server.calls[1]))
+                self.assertEqual(server.calls[1]["messages"][-2]["reasoning_content"], "fixture")
                 self.assertEqual(server.calls[0]["max_tokens"], r.CHECK_TOKENS)
