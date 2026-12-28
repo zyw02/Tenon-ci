@@ -128,6 +128,23 @@ class TextFrames:
         self.output.write(b"data: " + json.dumps(item, ensure_ascii=False).encode() + b"\n\n")
 
 
+def repeated_queries(groups):
+    """End a loop only when the entire latest round repeats earlier operations."""
+    def operations(group):
+        for call in group:
+            fn = call["function"]
+            args = fn["arguments"]
+            try:
+                args = json.dumps(json.loads(args), sort_keys=True)
+            except json.JSONDecodeError:
+                pass
+            yield fn["name"], args
+    if len(groups) < 2:
+        return False
+    previous = {key for group in groups[:-1] for key in operations(group)}
+    return all(key in previous for key in operations(groups[-1]))
+
+
 class Session:
     def __init__(self, r, material, budget, batch, role, *, checking=False):
         self.r, self.budget, self.batch = r, budget, batch
@@ -141,6 +158,9 @@ class Session:
         self.answer = None
         self.reads = 0
         self.thinking_confirmed = False
+        # In-memory, per conversation. Never pass provider-only continuation
+        # fields through the CLI's local store, a checkpoint, or another lane.
+        self.contexts = []
         if checking:
             self.prefix = [
                 dict(role="system", content=r.RULES + "\n" + role + """
@@ -161,7 +181,9 @@ Return one plain JSON object following this schema, without fences or commentary
         self.prefix = [
             dict(role="system", content=r.RULES + "\n" + role + """
 The full assigned diff and path index are already in your context.
-Use read, grep and glob only for unresolved questions. Group independent reads in one turn.
+Use read, grep and glob only to test specific plausible regressions whose resolution
+would change the verdict. Batch independent searches and reads in one turn. Reuse
+existing results. Do not open a new investigation for each changed file.
 The complete contents of added files already appear in the diff. Prefer a conclusion
 once you have checked the actual call chain. Ask only for specific missing evidence.
 Avoid broad exploration, rereading the patch or listing directories already in the index.
@@ -182,6 +204,27 @@ the start of issue detail. Always use an array for inspected and positive intege
             dict(role="user", content=r.compact({**material, "changed_files":indexed})),
         ]
 
+    def history(self, messages):
+        """Reattach opaque provider state to its exact completed tool turn."""
+        first = next(i for i, msg in enumerate(messages) if msg["role"] == "user")
+        history = [dict(msg) for msg in messages[first+1:]]
+        # The pinned adapter may send an empty placeholder. Never map by
+        # position alone. The same tool ID may recur in a later turn.
+        error = "invalid inspection plan"
+        cursor = 0
+        for ids, state in self.contexts:
+            self.r.require(cursor < len(history), error)
+            assistant = history[cursor]
+            self.r.require(assistant.get("role") == "assistant" and
+                           tuple(t.get("id") for t in assistant.get("tool_calls", ())) == ids, error)
+            assistant["reasoning_content"] = state
+            results = history[cursor+1:cursor+1+len(ids)]
+            self.r.require(len(results) == len(ids) and all(t.get("role") == "tool" for t in results)
+                           and {t.get("tool_call_id") for t in results} == set(ids), error)
+            cursor += 1 + len(ids)
+        self.r.require(cursor == len(history), error)
+        return history
+
     def forward(self, handler, body):
         r, budget = self.r, self.budget
         r.require(not self.error and not self.finished, "invalid review stream")
@@ -194,10 +237,7 @@ the start of issue detail. Always use an array for inspected and positive intege
             fn["parameters"]["properties"][key]["description"] = (
                 "Relative to the review workspace. Prefix Git paths with head/ or base/. "
                 "For example, head/Cargo.toml or base/sdk. Do not use absolute paths.")
-        messages = body["messages"]
-        first = next(i for i, msg in enumerate(messages) if msg["role"] == "user")
-        history = messages[first+1:]
-        r.require(all(msg["role"] in ("assistant","tool") for msg in history), "invalid inspection plan")
+        history = self.history(body["messages"])
         payload = dict(model=r.MODEL, messages=self.prefix + history, tools=tools,
                        thinking={"type":"enabled"}, reasoning_effort=r.EFFORT,
                        stream=True, stream_options={"include_usage":True})
@@ -210,32 +250,37 @@ the start of issue detail. Always use an array for inspected and positive intege
             limit = min(limit, r.CHECK_TOKENS)
         tool_count = sum(msg["role"] == "tool" for msg in history)
         groups = [msg["tool_calls"] for msg in history if msg.get("tool_calls")]
-        def operations(group):
-            return {(t["function"]["name"], t["function"]["arguments"]) for t in group}
-        duplicates = len(groups) > 1 and operations(groups[-1]) <= operations(groups[-2])
+        duplicates = repeated_queries(groups)
         if tool_count > self.reads:
             print(f"OpenCode source tool results: {tool_count}", flush=True)
             budget.note_lookup(Counter(tool=tool_count - self.reads))
             r.progress.send("lookup", request=budget.request, turn=self.turn,
-                            opencode=1, tool_results=tool_count)
+                            opencode=1, tool_results=tool_count, checking=int(self.checking))
             self.reads = tool_count
         self.turn += 1
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), r.NoRedirect)
         retried = widened = False
         while True:
-            if "tools" in payload and (duplicates or not budget.agent_can_explore(estimate)):
-                del payload["tools"]
+            if "tool_choice" not in payload and (duplicates or not budget.agent_can_explore(estimate)):
+                # DeepSeek ignores the prior turn context when tools are
+                # removed. Keep the same definitions but forbid further calls.
+                payload["tool_choice"] = "none"
                 payload["response_format"] = {"type":"json_object"}
                 end = ("Return checks for the supplied issues now, in order. Do not request more files. "
                        "Use unclear if evidence is missing.") if self.checking else r.FINAL_ONLY
                 payload["messages"].append(dict(role="user", content=end))
+                size = len(r.compact(payload).encode())
+                if size > r.MAX_MATERIAL:
+                    raise r.ContextFull("input exceeds review limit")
+                estimate = budget.estimate(self.batch, size)
+                limit = min(limit, max(4096, r.CONTEXT_WINDOW - estimate - 2048))
                 reason = "repeated tool calls" if duplicates else "reserved answer budget"
                 print(f"OpenCode finalizing {self.batch} ({reason}).", flush=True)
             ceiling = budget.allow(estimate, limit, primary=not self.checking)
             self.last_request = budget.request
             payload["max_tokens"] = ceiling
             ids = dict(request=budget.request, turn=self.turn, opencode=1, tool_results=self.reads,
-                       finalizing=int("tools" not in payload))
+                       finalizing=int(payload.get("tool_choice") == "none"))
             if self.checking:
                 ids["checking"] = 1
             r.progress.send("request", **ids, input_bytes=size, max_tokens=ceiling)
@@ -295,6 +340,7 @@ the start of issue detail. Always use an array for inspected and positive intege
         finish = usage = None
         last, chunks, thought, answer = 0, 0, 0, 0
         first_ms, text, has_tool, phase = None, [], False, None
+        continuation, call_ids = io.StringIO(), {}
         # Commit one complete step to OpenCode. A network interruption must never
         # deliver half a tool call or replay a partial answer on the next attempt.
         buffered = io.BytesIO()
@@ -329,13 +375,23 @@ the start of issue detail. Always use an array for inspected and positive intege
                               and not (delta.get("refusal") or delta.get("function_call")),
                               "invalid review stream")
                     finish = choice.get("finish_reason") or finish
-                    thought += len((delta.get("reasoning_content") or "").encode())
+                    fragment = delta.pop("reasoning_content", None) or ""
+                    thought += len(fragment.encode())
+                    r.require(thought <= r.MAX_MATERIAL, "invalid review stream")
+                    continuation.write(fragment)
                     content = delta.get("content") or ""
                     if content:
                         text.append(content)
                         answer += len(content.encode())
                     if delta.get("tool_calls"):
                         has_tool = True
+                        for call in delta["tool_calls"]:
+                            index = call.get("index")
+                            r.require(type(index) is int and index >= 0, "invalid review stream")
+                            if call.get("id"):
+                                r.require(isinstance(call["id"], str) and index not in call_ids,
+                                          "invalid review stream")
+                                call_ids[index] = call["id"]
                         answer += len(r.compact(delta["tool_calls"]).encode())
                     chunks += 1
                     next_phase = "writing" if answer else "thinking"
@@ -347,7 +403,9 @@ the start of issue detail. Always use an array for inspected and positive intege
                         r.progress.send(next_phase, **ids, chunks=chunks, first_ms=first_ms,
                                         reasoning_bytes=thought, answer_bytes=answer)
                         last, phase = now, next_phase
-                frames.send(item)
+                if item.get("usage") or any(c.get("finish_reason") or any(c["delta"].values())
+                                            for c in item["choices"]):
+                    frames.send(item)
         frames.flush()
         elapsed = round((time.monotonic() - start) * 1000)
         inputs, outputs, reasoning, hit, miss = r.counters({"usage":usage})
@@ -375,6 +433,10 @@ the start of issue detail. Always use an array for inspected and positive intege
             # be split across multiple events or include earlier explanations.
             self.answer = "".join(text).strip()
             r.require(self.answer, "incomplete review response")
+        else:
+            r.require(call_ids and sorted(call_ids) == list(range(len(call_ids)))
+                      and len(set(call_ids.values())) == len(call_ids), "invalid review stream")
+            self.contexts.append((tuple(call_ids[i] for i in range(len(call_ids))), continuation.getvalue()))
         handler.wfile.write(buffered.getbuffer())
         handler.wfile.write(b"data: [DONE]\n\n")
 
@@ -452,7 +514,11 @@ def run(r, ev, material, budget, batch, role, binary, *, shown=None):
         cache_bin.mkdir(parents=True)
         shutil.copy(rg, cache_bin / "rg")
         settings = config(server.server_port, session.token, r.MODEL, r.CONTEXT_WINDOW, r.REPORT_TOKENS, adapter)
+        # --pure still starts an npm install for the optional plugin SDK in
+        # each fresh home. This runner uses only preinstalled tools. Avoid a
+        # registry lookup (and version drift) while the model is responding.
         env = dict(HOME=temp, PATH="/usr/bin:/bin", OPENCODE_CONFIG_CONTENT=r.compact(settings),
+                   npm_config_offline="true",
                    OPENCODE_DISABLE_MODELS_FETCH="1", OPENCODE_DISABLE_AUTOUPDATE="1",
                    OPENCODE_DISABLE_PROJECT_CONFIG="1", OPENCODE_DISABLE_DEFAULT_PLUGINS="1",
                    OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER="true", OPENCODE_DISABLE_FFF="1")
@@ -467,6 +533,7 @@ def run(r, ev, material, budget, batch, role, binary, *, shown=None):
         finally:
             server.shutdown()
             thread.join()
+            session.contexts.clear()
         if session.error:
             raise session.error
         r.require(result.returncode == 0 and session.finished, "incomplete review response")

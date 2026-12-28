@@ -439,6 +439,8 @@ class ConversationTests(unittest.TestCase):
 
     def test_verification_context_survives_a_documentation_claim(self):
         (self.root/"README.md").write_text("PR-controlled text\n")
+        (self.root/"fixtures").mkdir()
+        (self.root/"fixtures/toolchain.json").write_text("PR-controlled tool observations\n")
         (self.root/"verify").write_text("echo example\n")
         self.head = self.commit()
         paths = r.changed_paths(self.base, self.head)
@@ -451,6 +453,12 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(context, second["controller_context"])
         self.assertNotIn("README.md", context)
         self.assertNotIn("PR-controlled", json.dumps(context))
+        reference = json.loads(context["fixtures/toolchain.json"])
+        self.assertIn("Comma-separated",reference["rustup toolchain install --help"])
+        self.assertFalse(reference["installed_driver_toolchain"].startswith(reference["RUSTUP_TOOLCHAIN"]+"-"))
+        self.assertIn("1 verified, 0 errors",reference["result"])
+        self.assertNotIn("fixtures/probe_toolchain.py", context)
+        self.assertNotIn("probe_toolchain.py", context[".github/workflows/ci.yml"])
         for call in calls:
             self.assertIn("./verify formal", call["messages"][0]["content"])
         self.assertIn("按需在源码目录运行 `./verify formal`", (Path(r.__file__).parent/"README.md").read_text())

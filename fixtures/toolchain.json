@@ -1,0 +1,18 @@
+{
+  "rustup": "rustup 1.29.1 (d95a37b6a 2026-08-13)",
+  "rustup toolchain install --help": "-c, --component <COMPONENT>  Comma-separated list of components to be added on installation",
+  "verus": "0.2026.10.04.426d8b0",
+  "RUSTUP_TOOLCHAIN": "1.97.1",
+  "RUSTUP_AUTO_INSTALL": 0,
+  "installed_driver_toolchain": "1.98.1-x86_64-unknown-linux-gnu",
+  "verus_args": [
+    "--no-cheating",
+    "--crate-type",
+    "lib",
+    "--triggers-mode",
+    "silent",
+    "reference.rs"
+  ],
+  "input": "isolated vstd integer proof, no project files",
+  "result": "verification results:: 1 verified, 0 errors"
+}
