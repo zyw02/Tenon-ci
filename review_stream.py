@@ -6,16 +6,21 @@ from http.client import IncompleteRead
 import json
 import os
 import ssl
+from threading import local
 import time
 
 
 class Progress:
     """The optional side channel cannot change the verdict, the call budget or stdout."""
     active = False
+    lane = local()
 
     def send(self, phase, **counters):
         if not self.active:
             return
+        part = getattr(self.lane, "part", 0)
+        if part:
+            counters.update(part=part, parts=2)
         data = {k: v for k, v in counters.items() if type(v) is int and 0 <= v < 2**53}
         line = json.dumps(dict(phase=phase, **data), separators=(",", ":"))
         print("Review progress " + line, flush=True)

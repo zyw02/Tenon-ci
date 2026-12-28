@@ -1,6 +1,7 @@
 """Carry verified work into a protected continuation workflow."""
 
 import json
+from threading import RLock
 from pathlib import Path
 
 MAX_BYTES = 4 * 1024 * 1024
@@ -19,6 +20,7 @@ def can_resume(document):
 
 class Checkpoint:
     def __init__(self, binding=None, attempt=1, output=None, previous=None, *, resume_from=None):
+        self.lock = RLock()
         self.binding, self.attempt, self.output = binding, attempt, output
         self.state = {"budget": None, "splits": {}, "reports": {}, "drafts": {}, "lookups": {}, "formats": {}}
         if resume_from is None:
@@ -47,5 +49,21 @@ class Checkpoint:
         temporary.replace(self.output)
 
     def record(self, section, key, value):
-        self.state[section][key] = value
-        self.save()
+        with self.lock:
+            self.state[section][key] = value
+            self.save()
+
+    def get(self, section, key):
+        with self.lock:
+            return self.state[section].get(key)
+
+    def set_budget(self, budget):
+        with self.lock:
+            self.state["budget"] = budget
+            self.save()
+
+    def complete(self, key, report):
+        with self.lock:
+            for section in ("drafts", "lookups"):
+                self.state[section].pop(key, None)
+            self.record("reports", key, report)

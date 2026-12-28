@@ -9,8 +9,8 @@ const {createInterface} = require('node:readline')
 const {promisify} = require('node:util')
 
 const phases = new Set(('account preparing request waiting buffered thinking writing received response ' +
-  'http lookup retry validating verified failed').split(' '))
-const keys = new Set(('request turn joint checking changed examined requests input_bytes max_tokens chunks ' +
+  'http lookup retry validating covering section_done section_failed verified failed').split(' '))
+const keys = new Set(('request turn joint checking part parts changed examined requests input_bytes max_tokens chunks ' +
   'reasoning_bytes answer_bytes first_ms status prompt_tokens completion_tokens reasoning_tokens ' +
   'elapsed_ms cache_hit stopped truncated retries requested resolved matched whole_file fields ' +
   'version path_not_in_tree anchor_not_found anchor_too_long anchor_outside_excerpt unreadable ' +
@@ -88,7 +88,11 @@ async function main() {
   const deadlineMinutes = reviewPass === '1' ? 60 : 25
   let deadline = setTimeout(checkDeadline, deadlineMinutes * 60 * 1000)
   function checkDeadline() {
-    const grace = reviewExtension(start, Date.now(), reviewPass, trace.events.at(-1))
+    const latest = trace.events.at(-1)
+    const phases = latest?.part ? [...new Map(trace.events.filter(row => row.part)
+      .map(row => [row.part, row])).values()] : [latest]
+    const now = Date.now()
+    const grace = Math.max(...phases.map(row => reviewExtension(start, now, reviewPass, row)))
     if (grace) deadline = setTimeout(checkDeadline, grace)
     else child.kill('SIGTERM')
   }

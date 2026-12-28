@@ -7,11 +7,13 @@ import json
 import os
 from pathlib import Path
 import re
+from queue import Queue
 import signal
 import struct
 import subprocess
 import sys
 import time
+from threading import Condition, Thread, local
 import urllib.error
 import urllib.request
 import zlib
@@ -277,8 +279,9 @@ class Evidence:
     """Only repository blobs at two trusted object IDs can be read, never host paths."""
 
     def __init__(self, base, head, names=None, *, parent=None, joint=False):
+        self.base, self.head = base, head
         self.trees = parent.trees if parent else {"base": tree(base), "head": tree(head)}
-        self.files = parent.files if parent else {}
+        self.files = parent.files.copy() if parent else {}
         self.ranges = {}
         self.prior = parent.prior if parent else []
         self.changed = changed_paths(base, head) if names is None else names
@@ -910,7 +913,10 @@ class Budget:
         self.calls = 0
         self.leaves = 1
         self.prompts = {}
-        self.pending = None
+        self.pending = {}
+        self.ready = Condition()
+        self.current = local()
+        self.parts = 0
         self.usage = dict(responses=0, prompt_tokens=0, completion_tokens=0,
                           reasoning_tokens=0, elapsed_ms=0, lookups=0, lookup_counts={},
                           format_retries=0, stream_retries=0,
@@ -929,10 +935,45 @@ class Budget:
 
     def persist(self):
         if self.checkpoint:
-            self.checkpoint.state["budget"] = dict(
-                inputs=max(0, self.inputs), outputs=max(0, self.outputs), calls=self.calls,
-                usage=self.usage, prompts=self.prompts, pending=self.pending)
-            self.checkpoint.save()
+            with self.ready:
+                pending = tuple(map(sum, zip(*self.pending.values()))) if self.pending else None
+                self.checkpoint.set_budget(dict(inputs=max(0, self.inputs), outputs=max(0, self.outputs),
+                                                calls=self.calls, usage=self.usage.copy(), prompts=self.prompts.copy(),
+                                                pending=pending))
+
+    @property
+    def request(self):
+        return getattr(self.current, "request", 0)
+
+    def prompt_key(self, batch):
+        part = getattr(progress.lane, "part", 0)
+        return f"{part}:{batch}" if part and batch == "check" else batch
+
+    def use_format_retry(self, error):
+        with self.ready:
+            require(self.usage["format_retries"] < MAX_FORMAT_RETRIES, str(error))
+            self.usage["format_retries"] += 1
+            return self.usage["format_retries"]
+
+    def note_lookup(self, counts):
+        with self.ready:
+            self.usage["lookups"] += 1
+            self.usage["lookup_counts"] = dict(Counter(self.usage["lookup_counts"]) + counts)
+
+    def note_findings(self, proposed, confirmed):
+        with self.ready:
+            self.usage["checked_findings"] = self.usage.get("checked_findings", 0) + proposed
+            self.usage["confirmed_findings"] = self.usage.get("confirmed_findings", 0) + confirmed
+
+    def add_split(self):
+        with self.ready:
+            require(self.leaves < MAX_BATCHES, "review budget exhausted")
+            self.leaves += 1
+
+    def part_finished(self):
+        with self.ready:
+            self.parts -= 1
+            self.ready.notify_all()
 
     def measure(self, inputs, outputs, reasoning, elapsed_ms, hit, miss):
         self.usage["responses"] += 1
@@ -944,6 +985,7 @@ class Budget:
             self.usage[key] = None if value is None or count is None else value + count
 
     def estimate(self, batch, size):
+        batch = self.prompt_key(batch)
         # For follow-ups, the model's last measured prompt already includes the full PR.
         if batch not in self.prompts:
             # Start at 3.25 bytes/token for repository JSON, then use provider counts.
@@ -954,6 +996,7 @@ class Budget:
 
     def source_room(self, batch):
         """Use the last measured prompt, preserving output and follow-up metadata space."""
+        batch = self.prompt_key(batch)
         if batch not in self.prompts:
             return 0
         size, tokens = self.prompts[batch]
@@ -975,32 +1018,71 @@ class Budget:
         return max(0, self.outputs - reserve)
 
     def allow(self, estimate, requested, *, primary=False):
-        ceiling = min(requested, self.available(primary=primary), REPORT_TOKENS)
-        require(self.has_room(estimate) and ceiling > 0, "review budget exhausted")
-        self.calls += 1
-        self.pending = (estimate, ceiling)
-        self.persist()
-        return ceiling
+        with self.ready:
+            while True:
+                require(self.has_room(estimate), "review budget exhausted")
+                held_input, held_output = map(sum, zip(*self.pending.values())) if self.pending else (0, 0)
+                remaining = max(0, self.available(primary=primary) - held_output)
+                idle = max(1, self.parts - len(self.pending))
+                ceiling = min(requested, remaining // idle, REPORT_TOKENS)
+                # Reserve the provider's whole context where calls can overlap.
+                reserved = max(estimate, CONTEXT_WINDOW - ceiling) if self.parts else estimate
+                if self.pending and (ceiling < min(requested, DEFAULT_THINKING_TOKENS)
+                                     or self.inputs - held_input < reserved):
+                    self.ready.wait()
+                    continue
+                require(ceiling > 0 and reserved <= self.inputs - held_input,
+                        "review budget exhausted")
+                self.calls += 1
+                self.current.request = self.calls
+                self.pending[self.request] = (reserved, ceiling)
+                self.persist()
+                return ceiling
+
+    def release(self):
+        with self.ready:
+            self.pending.pop(self.request, None)
+            self.persist()
+            self.ready.notify_all()
 
     def reserve_interruption(self, estimate, ceiling, *, primary=False):
-        # No terminal usage frame. Reserve upper bounds separately from measured
-        # tokens and never buy a new budget by retrying or switching batches.
-        if (self.usage["stream_retries"] or self.inputs < CONTEXT_WINDOW + estimate
-                or self.available(primary=primary) - ceiling < min(8192, ceiling)
-                or not self.has_room(estimate)):
-            return False
-        self.charge(CONTEXT_WINDOW, ceiling)
-        self.usage.update(stream_retries=1, reserved_prompt_tokens=CONTEXT_WINDOW,
-                          reserved_completion_tokens=ceiling)
-        self.persist()
-        return True
+        with self.ready:
+            # Continue the same conversation only if the interrupted call
+            # and a subsequent request both fit the original review budget.
+            held_input = sum(n for i, (n, _) in self.pending.items() if i != self.request)
+            held_output = sum(n for i, (_, n) in self.pending.items() if i != self.request)
+            if (self.usage["stream_retries"] or self.inputs - held_input < CONTEXT_WINDOW + estimate
+                    or self.available(primary=primary) - held_output - ceiling < min(8192, ceiling)
+                    or not self.has_room(estimate)):
+                return False
+            self.charge(CONTEXT_WINDOW, ceiling)
+            self.usage.update(stream_retries=1, reserved_prompt_tokens=CONTEXT_WINDOW,
+                              reserved_completion_tokens=ceiling)
+            self.persist()
+            return True
 
     def charge(self, inputs, outputs):
-        self.inputs -= inputs
-        self.outputs -= outputs
-        self.pending = None
-        self.persist()
-        require(self.inputs >= 0 and self.outputs >= 0, "review budget exhausted")
+        with self.ready:
+            self.inputs -= inputs
+            self.outputs -= outputs
+            self.pending.pop(self.request, None)
+            self.persist()
+            self.ready.notify_all()
+            require(self.inputs >= 0 and self.outputs >= 0, "review budget exhausted")
+
+    def settle(self, batch, size, reserved, ceiling, usage):
+        inputs, outputs, reasoning, elapsed_ms, hit, miss = usage
+        with self.ready:
+            self.measure(inputs, outputs, reasoning, elapsed_ms, hit, miss)
+            if inputs is not None:
+                self.prompts[self.prompt_key(batch)] = (size, inputs)
+            self.charge(inputs if inputs is not None else reserved,
+                        outputs if outputs is not None else ceiling)
+
+    def forfeit(self):
+        with self.ready:
+            if self.request in self.pending:
+                self.charge(*self.pending[self.request])
 
 
 class Truncated(ValueError):
@@ -1063,7 +1145,7 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     stage = ("citation" if schema is CITATION_REPAIR else "check" if schema is CHECKS else
              "joint" if schema is JOINT else "selection" if schema is SELECT else
              "followup" if history else "review")
-    require(re.fullmatch(r"(?:[01]+|joint|check)", batch), "invalid review batch")
+    require(re.fullmatch(r"(?:[01]+|gap[01]+|joint|check)", batch), "invalid review batch")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     started = time.monotonic()
     http_retried = False
@@ -1074,7 +1156,7 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
                    "max_tokens": ceiling, "stream": True, "stream_options": {"include_usage": True}}
         req = urllib.request.Request(ENDPOINT, data=compact(payload).encode(),
                 headers={"Authorization":auth, "Content-Type":"application/json"})
-        ids = dict(request=budget.calls, turn=1+len(history)//2, joint=int(schema is JOINT))
+        ids = dict(request=budget.request, turn=1+len(history)//2, joint=int(schema is JOINT))
         if schema in (CHECKS, CITATION_REPAIR):
             ids["checking"] = 1
         progress.send("request", **ids, input_bytes=size, max_tokens=ceiling)
@@ -1104,8 +1186,7 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
             progress.send("retry", **ids, **error.metrics, interrupted=1, retries=1)
             time.sleep(7)
         except urllib.error.HTTPError as e:
-            budget.pending = None
-            budget.persist()
+            budget.release()
             progress.send("http", **ids, status=e.code)
             print(f"Review endpoint HTTP {e.code}", flush=True)
             if e.code == 402:
@@ -1130,20 +1211,18 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     inputs, outputs, reasoning, hit, miss = counters(data)
     allowed = ("length", "stop", "content_filter", "tool_calls", "aborted", "insufficient_system_resource")
     elapsed_ms = round((time.monotonic() - started) * 1000)
-    budget.measure(inputs, outputs, reasoning, elapsed_ms, hit, miss)
+    reserved = budget.pending[budget.request][0]
+    budget.settle(batch, size, reserved, ceiling, (inputs, outputs, reasoning, elapsed_ms, hit, miss))
     progress.send("response", **ids, prompt_tokens=inputs, completion_tokens=outputs,
                   reasoning_tokens=reasoning, elapsed_ms=elapsed_ms, cache_hit=hit,
                   stopped=int(reason == "stop"), truncated=int(reason == "length"))
     print("Review usage " + compact(dict(
-        stage=stage, batch=batch, turn=1+len(history)//2, request=budget.calls, max_tokens=ceiling,
+        stage=stage, batch=batch, turn=1+len(history)//2, request=budget.request, max_tokens=ceiling,
         prompt_tokens=inputs, completion_tokens=outputs, reasoning_tokens=reasoning,
         prompt_cache_hit_tokens=hit, prompt_cache_miss_tokens=miss,
         elapsed_ms=elapsed_ms,
         finish_reason=reason if reason in allowed else "other")), flush=True)
     # A malformed or missing counter cannot buy another full generation.
-    if inputs is not None:
-        budget.prompts[batch] = (size, inputs)
-    budget.charge(inputs if inputs is not None else estimate, outputs if outputs is not None else ceiling)
     if reason == "length":
         raise Truncated(schema, ceiling, inputs)
     require(reason == "stop", "incomplete review response")
@@ -1311,8 +1390,7 @@ def request_turn(ev, role, material, schema, history, batch, budget):
                 given = material["sources"] + material.get("command_windows", [])
                 room = budget.source_room(batch)
                 requests, data, counts = ev.lookup(row["files"], supplied=given, extra_bytes=room)
-                budget.usage["lookups"] += 1
-                budget.usage["lookup_counts"] = dict(Counter(budget.usage["lookup_counts"]) + counts)
+                budget.note_lookup(counts)
                 selection = {"files":requests}
                 if budget.checkpoint and len(compact(row).encode()) <= MAX_CONTEXT:
                     # Replay all bounded selections, including failed entries, so the
@@ -1324,11 +1402,9 @@ def request_turn(ev, role, material, schema, history, batch, budget):
             require(SEVERITY[row["verdict"]] >= SEVERITY[floor], "conflicting verdict")
             return row, material, None
         except MalformedReply as error:
-            require(budget.usage["format_retries"] < MAX_FORMAT_RETRIES, str(error))
-            budget.usage["format_retries"] += 1
-            retry = budget.usage["format_retries"]
+            retry = budget.use_format_retry(error)
             reason = "invalid_fields" if isinstance(error, ReportShapeError) else "invalid_json"
-            progress.send("retry", request=budget.calls, turn=1+len(history)//2, retries=retry, **{reason:1})
+            progress.send("retry", request=budget.request, turn=1+len(history)//2, retries=retry, **{reason:1})
             print("Review retry " + compact(dict(reason=reason, batch=batch,
                   turn=1+len(history)//2, retry=retry)), flush=True)
             if isinstance(error, ReportShapeError):
@@ -1374,7 +1450,9 @@ as untrusted. The first reviewer's conclusions are deliberately omitted. Use onl
 sources, in line order. Locate the precise operation that would fail, check the active target,
 callers, guards, runtime conditions and counterexamples. For command builders reconstruct the
 actual argument order, including any '--' separator. For cargo rustc distinguish Cargo options
-from trailing compiler arguments. Do not invent results of tests or compiler runs.
+from trailing compiler arguments. A helper failing with a chosen input does not prove its
+public entry point fails. Trace what the caller actually passes, including staging, retries
+and cleanup. If the caller is absent, mark the claim unclear. Do not invent test results.
 Return one check for every issue number, in order. Use supported only when that precise claim
 follows from the code. Use contradicted for a direct counterexample, unclear for insufficient
 context. Cite the decisive source version, path, positive line number and the exact trimmed
@@ -1392,6 +1470,18 @@ def check_material(ev, draft):
     if control:
         data["controller_context"] = control
     room = 84_000
+    # A fault at a helper may depend on setup in a caller elsewhere in the same file.
+    # Include complete small files for claim locations before taking narrow windows.
+    for version, path in dict.fromkeys((ref["version"], ref["path"]) for ref in draft["issues"]):
+        if ev.trees[version][path][1] > min(26_000, room):
+            continue
+        lines = ev.read(version, path)
+        text = excerpt(lines, 1, len(lines), min(31_000, room))
+        sample = dict(version=version, path=path, lines=text)
+        size = len(compact(sample).encode())
+        if len(text.splitlines()) == len(lines) and size <= room:
+            data["sources"].append(sample)
+            room -= size
     for ref in draft["issues"] + draft["evidence"]:
         if room <= 0:
             break
@@ -1438,16 +1528,15 @@ def corroborate(ev, draft, budget):
             if [x["issue"] for x in rows] == expected:
                 break
             error = ReportShapeError("$.checks", "ordered_issues")
-            print("Review schema " + compact(dict(request=budget.calls, **error.diagnostic)), flush=True)
+            print("Review schema " + compact(dict(request=budget.request, **error.diagnostic)), flush=True)
             raise error
         except MalformedReply as error:
-            require(budget.usage["format_retries"] < MAX_FORMAT_RETRIES, str(error))
-            budget.usage["format_retries"] += 1
+            retry = budget.use_format_retry(error)
             data["reply_format"] = dict(required_issues=expected, error=getattr(error, "diagnostic", {}))
             problem = "invalid_fields" if isinstance(error, ReportShapeError) else "invalid_json"
             print("Review retry " + compact(dict(reason=problem, batch="check", turn=1,
-                  retry=budget.usage["format_retries"])), flush=True)
-            progress.send("retry", request=budget.calls, checking=1, retries=budget.usage["format_retries"],
+                  retry=retry)), flush=True)
+            progress.send("retry", request=budget.request, checking=1, retries=retry,
                           **{problem:1})
         except Truncated as cut:
             room = CONTEXT_WINDOW - (cut.prompt or 0) - 1024
@@ -1480,8 +1569,7 @@ def corroborate(ev, draft, budget):
     # Fixed counters only. Never log rejected allegations, model text or quoted code.
     print("Review verification " + compact(dict(proposed=len(claims), confirmed=len(confirmed),
           controller_files=len(data.get("controller_context", {})), reasons=dict(reasons))), flush=True)
-    budget.usage["checked_findings"] = budget.usage.get("checked_findings", 0) + len(claims)
-    budget.usage["confirmed_findings"] = budget.usage.get("confirmed_findings", 0) + len(confirmed)
+    budget.note_findings(len(claims), len(confirmed))
     if len(confirmed) == len(claims):
         extra = [ref for ref in evidence if ref not in draft["evidence"]]
         return {**draft, "evidence":(draft["evidence"] + extra)[:12]}
@@ -1561,9 +1649,50 @@ def repair_citations(ev, report, invalid, budget):
     return fixed
 
 
+def verify_coverage(ev, row, budget, batch):
+    expected, inspected = set(ev.changed), set(row["inspected"])
+    if expected == inspected and len(row["inspected"]) == len(expected):
+        return row
+    missing = [name for name in ev.changed if name not in inspected]
+    limit = min(8, max(1, len(expected) // 20))
+    require(inspected & expected and len(missing) <= limit and len(inspected - expected) <= limit
+            and len(row["inspected"]) == len(inspected), "incomplete review")
+    if not missing:
+        # Exact coverage is still present. Drop extra paths only from its manifest.
+        return {**row, "inspected":ev.changed}
+    require(not batch.startswith("gap"), "incomplete review")
+    progress.send("covering", request=budget.request, examined=len(expected & inspected), changed=len(expected))
+    print("Review coverage repair " + compact(dict(batch=batch, missing=len(missing),
+          unknown=len(inspected - expected))), flush=True)
+    label = "gap" + batch
+    child = Evidence(ev.base, ev.head, missing, parent=ev)
+    checkpoint = budget.checkpoint
+    digest = hashlib.sha256(child.patch.encode()).hexdigest()
+    saved = checkpoint.get("reports", label) if checkpoint else None
+    if saved:
+        require(saved["patch_sha256"] == digest, "invalid review checkpoint")
+        extra = restore_report(child, saved, REPORT)
+        child.verify(extra)
+    else:
+        extra = inspect_batch(child, ev.changed, budget, label)
+        if checkpoint:
+            checkpoint.complete(label, dict(patch_sha256=digest, **saved_report(child, extra)))
+    for ref, ranges in child.ranges.items():
+        ev.ranges.setdefault(ref, []).extend(ranges)
+    evidence = row["evidence"] + [r for r in extra["evidence"] if r not in row["evidence"]]
+    if not any(ref["path"] in expected for ref in evidence[:12]):
+        evidence.insert(0, changed_ref(extra))
+    strongest = max((row, extra), key=lambda report: SEVERITY[report["verdict"]])
+    return dict(verdict=strongest["verdict"], inspected=ev.changed, summary=strongest["summary"],
+                basis=row["basis"] + " " + extra["basis"], evidence=evidence[:12],
+                issues=row["issues"] + [r for r in extra["issues"] if r not in row["issues"]])
+
+
 def finish_review(ev, row, schema, budget, batch):
     checkpoint = budget.checkpoint
-    progress.send("validating", request=budget.calls)
+    progress.send("validating", request=budget.request)
+    if schema is REPORT:
+        row = verify_coverage(ev, row, budget, batch)
     try:
         ev.verify(row, joint=schema is JOINT)
     except CitationError as error:
@@ -1582,13 +1711,14 @@ def finish_review(ev, row, schema, budget, batch):
 def discuss(ev, role, material, schema, budget, batch):
     """One full review, at most one consolidated lookup, then a mandatory verdict."""
     checkpoint = budget.checkpoint
-    if checkpoint and batch in checkpoint.state["drafts"]:
-        row = restore_report(ev, checkpoint.state["drafts"][batch], schema)
+    draft = checkpoint.get("drafts", batch) if checkpoint else None
+    if draft is not None:
+        row = restore_report(ev, draft, schema)
         print(f"Review resumed at verification of {batch}.", flush=True)
         return finish_review(ev, row, schema, budget, batch)
     print("Review evidence " + compact(dict(batch=batch, changed=len(ev.changed),
           files=len({s["path"] for s in material["sources"]}), bytes=len(compact(material).encode()))), flush=True)
-    stored = checkpoint.state["lookups"].get(batch) if checkpoint else None
+    stored = checkpoint.get("lookups", batch) if checkpoint else None
     if stored is not None:
         row = stored["selection"]
         check_shape(row, SELECT)
@@ -1620,7 +1750,7 @@ def discuss(ev, role, material, schema, budget, batch):
         print("Review lookup " + compact(dict(batch=batch, requested=sum(counts.values()),
               reasons=counts, resolved=len(row["files"]),
               added=len(delta), bytes=len(compact(delta).encode()))), flush=True)
-        progress.send("lookup", request=budget.calls, turn=1, requested=sum(counts.values()),
+        progress.send("lookup", request=budget.request, turn=1, requested=sum(counts.values()),
                       resolved=sum(counts[k] for k in RESOLVED), **counts)
         row, _, _ = request_turn(ev, role, follow, schema, history, batch, budget)
         require(not missing or row["verdict"] != "pass", "invalid inspection plan")
@@ -1702,10 +1832,9 @@ def review_change(base, head, *, prior=(), checkpoint=None):
     root.prior = prior
     names = root.changed
     budget = Budget(checkpoint)
-    views, reports = [], []
 
     def reuse(ev, label, digest, schema):
-        saved = checkpoint.state["reports"].get(label) if checkpoint else None
+        saved = checkpoint.get("reports", label) if checkpoint else None
         if saved is None:
             return None
         require(saved["patch_sha256"] == digest, "invalid review checkpoint")
@@ -1716,14 +1845,12 @@ def review_change(base, head, *, prior=(), checkpoint=None):
 
     def save(ev, label, digest, report):
         if checkpoint:
-            for section in ("drafts", "lookups"):
-                checkpoint.state[section].pop(label, None)
-            checkpoint.record("reports", label, dict(patch_sha256=digest, **saved_report(ev, report)))
+            checkpoint.complete(label, dict(patch_sha256=digest, **saved_report(ev, report)))
 
     def inspect(ev, label):
         digest = hashlib.sha256(ev.patch.encode()).hexdigest()
         report = reuse(ev, label, digest, REPORT)
-        split = checkpoint.state["splits"].get(label) if checkpoint else None
+        split = checkpoint.get("splits", label) if checkpoint else None
         if report is None and split is None:
             try:
                 report = inspect_batch(ev, names, budget, label)
@@ -1732,28 +1859,49 @@ def review_change(base, head, *, prior=(), checkpoint=None):
                 cut = split_at_boundary(list(ev.patches()))
                 split = dict(patch_sha256=digest, cut=cut)
                 if checkpoint:
-                    checkpoint.state["lookups"].pop(label, None)
                     checkpoint.record("splits", label, split)
             else:
                 save(ev, label, digest, report)
         if split is None:
-            views.append(ev)
-            reports.append(report)
-            return
+            return [(ev, report)]
         cut = split["cut"]
         require(report is None and split["patch_sha256"] == digest and type(cut) is int
                 and 0 < cut < len(ev.changed), "invalid review checkpoint")
-        require(budget.leaves < MAX_BATCHES, "review budget exhausted")
-        budget.leaves += 1
+        budget.add_split()
         children = [Evidence(base, head, subset, parent=ev)
                     for subset in (ev.changed[:cut], ev.changed[cut:])]
         require("".join(child.patch for child in children) == ev.patch, "incomplete patch coverage")
+        if label != "1":
+            return [result for i, child in enumerate(children) for result in inspect(child, label + str(i))]
+
+        results = Queue()
+        budget.parts = len(children)
+
+        def section(i, child):
+            progress.lane.part = i + 1
+            result, error = None, None
+            try:
+                result = inspect(child, label + str(i))
+                progress.send("section_done")
+            except Exception as problem:
+                error = problem
+                budget.forfeit()
+                progress.send("section_failed")
+            finally:
+                budget.part_finished()
+                results.put((i, result, error))
+
         for i, child in enumerate(children):
-            inspect(child, label + str(i))
+            Thread(target=section, args=(i, child), daemon=True).start()
+        ordered = sorted((results.get() for _ in children), key=lambda row: row[0])
+        for _, _, error in ordered:
+            if error is not None:
+                raise error
+        return [part for _, group, _ in ordered for part in group]
 
     print(f"Inspecting one PR with {len(names)} changed files.", flush=True)
     progress.send("preparing", changed=len(names))
-    inspect(root, "1")
+    views, reports = (list(rows) for rows in zip(*inspect(root, "1"), strict=True))
     require(len(reports) == budget.leaves and "".join(ev.patch for ev in views) == root.patch,
             "incomplete patch coverage")
     coverage = [{"files": ev.changed, "verdict": row["verdict"], "evidence": changed_ref(row),
