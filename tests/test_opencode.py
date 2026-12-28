@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,6 +17,113 @@ import opencode_review as oc
 
 
 class FramesTest(unittest.TestCase):
+    def test_compact_correction_does_not_reuse_large_diff_estimate(self):
+        budget = r.Budget()
+        budget.prompts["1"] = (1_330_000, 378000)
+        budget.inputs = 80_000
+        self.assertTrue(budget.has_room(budget.estimate("1", 3000)))
+        self.assertEqual(budget.estimate("1", 1_332_000), 379000)
+        self.assertFalse(budget.agent_can_explore(378000))
+
+    def test_numeric_files_and_strict_json_wrapper(self):
+        value = dict(verdict="pass", inspected=[1,"@3"], summary="checked", basis="caller",
+                     evidence=[dict(path="code.rs", version="head", line=1, detail="checked")], issues=[])
+        with patch.object(r, "ask", side_effect=AssertionError("unnecessary correction")):
+            row = oc.parse_report(r, "```JSON\r\n"+json.dumps(value)+"\r\n```", r.Budget(), "1", 1)
+            self.assertEqual(oc.expand_coverage(row, ["code.rs","gap.md","lib.rs"])["inspected"],
+                             ["code.rs","lib.rs"])
+
+    def test_malformed_reports_cannot_be_repaired_into_approval(self):
+        for raw in ('{"verdict":"block"', '{"verdict":"pass","issues":[{}],"summary":"x"}',
+                    '{"verdict":"block","summary":"x"}'):
+            budget = r.Budget()
+            with patch.object(r, "ask", return_value=({"verdict":"pass"},r.MODEL)) as ask:
+                with self.assertRaisesRegex(ValueError, "conflicting verdict"):
+                    oc.parse_report(r, raw, budget, "1", 1)
+                self.assertEqual(ask.call_args.kwargs["batch"], "check")
+                self.assertEqual(budget.usage["format_retries"],1)
+
+    def test_corrected_read_requires_same_tool_path_version_and_range(self):
+        root = Path("/tmp/fixture")
+        def key(name, line=12):
+            return oc.tool_key({"tool":"read","state":{"input":{"filePath":name,"offset":line}}}, root)
+        self.assertEqual(key("head/src/lib.rs"), key("/tmp/fixture/head/src/lib.rs"))
+        self.assertNotEqual(key("base/src/lib.rs"), key("head/src/lib.rs"))
+        self.assertNotEqual(key("head/src/lib.rs", 4), key("head/src/lib.rs"))
+
+    def test_transport_retry_delivers_one_answer_in_the_same_conversation(self):
+        session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+        event = dict(model=r.MODEL,
+                     choices=[dict(index=0, delta={"reasoning_content":"fixture","content":"{}"}, finish_reason="stop")],
+                     usage=dict(prompt_tokens=20,completion_tokens=3))
+        response = io.BytesIO(("data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n").encode())
+        body = dict(messages=[dict(role="user",content="start")],
+                    tools=[dict(function=dict(name=name,parameters=dict(properties=dict(filePath={},path={}))))
+                           for name in ("read","grep","glob")])
+        handler = SimpleNamespace(wfile=io.BytesIO(),start_stream=lambda:None)
+        with patch.object(oc.urllib.request, "build_opener") as opener, patch.object(oc.time, "sleep"), \
+                patch.object(r, "auth_header", return_value="Bearer local-test-credential"):
+            opener.return_value.open.side_effect = [ConnectionError(), response]
+            session.forward(handler, body)
+        self.assertEqual(session.budget.usage["stream_retries"], 1)
+        self.assertEqual(session.budget.calls, 2)
+        self.assertEqual(session.turn, 1)
+        self.assertEqual(handler.wfile.getvalue().count(b"[DONE]"), 1)
+        self.assertEqual(session.answer, "{}")
+
+    def test_report_ranges_never_fill_an_unreported_gap(self):
+        files = ["code.rs", "README.md", "notes.md", "test.rs", "lib.rs"]
+        draft = {"inspected":["@1-2", "@4-4", "lib.rs", "@3-6", "other", "@2-1"]}
+        self.assertEqual(oc.expand_coverage(draft, files)["inspected"],
+                         ["code.rs", "README.md", "test.rs", "lib.rs"])
+
+    def test_only_exact_ids_in_the_pinned_scope_count(self):
+        files = ["a", "b", "c", "d", "1", "4-5"]
+        row = {"inspected":["1", "4-5", "@2-@3", "code 1-4", "0-3", "5..8"]}
+        self.assertEqual(oc.expand_coverage(row, files)["inspected"], ["b", "c", "1", "4-5"])
+        self.assertEqual(oc.expand_coverage({"inspected":["@1..2", "4"]}, files)["inspected"],
+                         ["a","b","d"])
+
+    def test_invalid_roles_and_refusals_never_become_an_answer(self):
+        for extra in ({"role":"user"},{"refusal":"refused"},{"function_call":{"name":"read"}}):
+            session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+            event = dict(model=r.MODEL, choices=[dict(index=0,delta=dict(content="{}",**extra),finish_reason="stop")])
+            source = io.BytesIO(("data: " + json.dumps(event)+"\n\ndata: [DONE]\n\n").encode())
+            with self.assertRaisesRegex(ValueError,"invalid review stream"):
+                session.stream(source,SimpleNamespace(wfile=io.BytesIO()),{},100,100,0)
+            self.assertIsNone(session.answer)
+
+    def test_no_implicit_confirmation_of_thinking(self):
+        session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+        final = io.BytesIO()
+        event = dict(model=r.MODEL, choices=[dict(index=0, delta={"content":"{}"}, finish_reason="stop")],
+                     usage=dict(prompt_tokens=20, completion_tokens=3))
+        response = io.BytesIO(("data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n").encode())
+        ceiling = session.budget.allow(20, 100)
+        with self.assertRaisesRegex(ValueError, "unconfirmed thinking mode"):
+            session.stream(response, SimpleNamespace(wfile=final), {}, 100, ceiling, 0)
+        self.assertNotIn(b"data:", final.getvalue())
+
+    def test_read_limit_accounts_for_next_prompt_and_other_lanes(self):
+        budget = r.Budget()
+        self.assertTrue(budget.agent_can_explore(370000))
+        budget.inputs = 810000
+        self.assertFalse(budget.agent_can_explore(370000))
+        self.assertTrue(budget.agent_can_explore(200000))
+        budget.parts = 2
+        budget.leaves = 2
+        self.assertFalse(budget.agent_can_explore(200000))
+
+    def test_interruption_does_not_deliver_partial_tool_call(self):
+        session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+        event = dict(model=r.MODEL, choices=[dict(index=0, delta=dict(tool_calls=[{"index":0}]))])
+        src = io.BytesIO(("data: " + json.dumps(event) + "\n\n").encode())
+        dest = io.BytesIO()
+        with self.assertRaises(r.StreamInterrupted) as caught:
+            session.stream(src, SimpleNamespace(wfile=dest), {}, 100, 100, 0)
+        self.assertFalse(caught.exception.retryable)
+        self.assertNotIn(b"data:", dest.getvalue())
+
     def test_text_coalescing_preserves_tool_boundaries(self):
         output = io.BytesIO()
         frames = oc.TextFrames(output)
@@ -41,20 +149,26 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         if len(self.server.calls) == 1:
-            action = dict(name="read", arguments=json.dumps(dict(filePath="head/caller.rs.txt")))
+            action = dict(name="read", arguments=json.dumps(dict(filePath="head/caller.rs")))
             result = dict(tool_calls=[dict(index=0, type="function", id="call_1", function=action)])
             finish = "tool_calls"
         else:
             ref = dict(path="code.rs", version="head", line=1, detail="checked")
-            result = dict(content=json.dumps(dict(verdict="pass", inspected=["code.rs"],
-                          summary="checked", basis="caller", evidence=[ref], issues=[])))
+            if getattr(self.server,"checking",False):
+                decision = dict(checks=[dict(issue=1,status="supported",version="head",path="caller.rs",
+                                             line=1,quote="// caller.rs pinned evidence",detail="verified caller")])
+            else:
+                decision = dict(verdict="pass", inspected=["@1-1"],
+                                summary="checked", basis="caller", evidence=[ref], issues=[])
+            result = dict(content=json.dumps(decision))
             finish = "stop"
-        for delta, reason in [(dict(role="assistant", reasoning_content="fixture"), None),
+        reasoning = "fixture" if finish == "tool_calls" else ""
+        for delta, reason in [(dict(role="assistant", reasoning_content=reasoning), None),
                               (result, None), ({}, finish)]:
             item = dict(id="chatcmpl-1", model=r.MODEL, created=1, object="chat.completion.chunk",
                         choices=[dict(index=0, delta=delta, finish_reason=reason)],
                         usage=dict(prompt_tokens=400, completion_tokens=20, total_tokens=420,
-                                   completion_tokens_details=dict(reasoning_tokens=10)))
+                                   completion_tokens_details=dict(reasoning_tokens=10 if reasoning else 0)))
             self.wfile.write(("data: " + json.dumps(item) + "\n\n").encode())
         self.wfile.write(b"data: [DONE]\n\n")
 
@@ -84,21 +198,56 @@ class OpenCodeTest(unittest.TestCase):
             extra = r.git("rev-parse", "HEAD").decode().strip()
             with tempfile.TemporaryDirectory() as source:
                 oc.snapshots(r, r.Evidence(commits[-1], extra, ["opencode.json"]), Path(source))
-                self.assertTrue((Path(source) / "head/opencode.json.txt").is_file())
+                self.assertTrue((Path(source) / "head/caller.rs").is_file())
                 self.assertFalse((Path(source) / "head/opencode.json").exists())
-                self.assertFalse((Path(source) / "head/link.txt").exists())
+                self.assertFalse((Path(source) / "head/link").is_symlink())
             evidence = r.Evidence(*commits)
             with patch.object(r, "ENDPOINT", f"http://127.0.0.1:{server.server_port}/chat/completions"), \
                     patch.dict(os.environ, DEEPSEEK_API_KEY="fixture-token-for-testing"):
                 budget = r.Budget()
+                budget.calls = 2*r.MAX_BATCHES - 2
                 row = oc.run(r, evidence, evidence.initial(), budget, "1", r.JUDGE, binary)
             evidence.verify(row)
             self.assertIn((1, 1), evidence.ranges["head", "caller.rs"])
-            self.assertEqual(budget.calls, 2)
+            self.assertEqual(budget.calls, 2*r.MAX_BATCHES)
             self.assertEqual(budget.usage["prompt_tokens"], 800)
             first, second = server.calls
             self.assertEqual(first["reasoning_effort"], "low")
             self.assertEqual(first["thinking"], {"type":"enabled"})
             self.assertEqual({tool["function"]["name"] for tool in first["tools"]}, {"read","grep","glob"})
-            self.assertIn("caller.rs pinned evidence", str(second["messages"][-1]))
-            self.assertIn("reasoning_content", second["messages"][-2])
+            self.assertNotIn("tools", second)
+            self.assertIn("caller.rs pinned evidence", str(second["messages"][-2]))
+            self.assertIn("reasoning_content", second["messages"][-3])
+            self.assertIn(r.FINAL_ONLY, second["messages"][-1]["content"])
+            # Exercise the same high-level entry point used by the runner,
+            # including the real CLI, report and checkpoint bindings.
+            server.calls.clear()
+            with patch.object(r, "ENDPOINT", f"http://127.0.0.1:{server.server_port}/chat/completions"), \
+                    patch.object(r, "AGENT_BINARY", binary), \
+                    patch.dict(os.environ, DEEPSEEK_API_KEY="fixture-token-for-testing"):
+                checkpoint = r.Checkpoint(output=Path(folder)/"fixture-checkpoint.json")
+                report = r.review_change(*commits, checkpoint=checkpoint)
+                self.assertEqual(report["review"]["verdict"], "pass")
+                self.assertEqual(report["review"]["inspected"], ["code.rs"])
+                self.assertEqual(report["usage"]["requests"], 2)
+                self.assertIn("1", checkpoint.state["reports"])
+                self.assertFalse(checkpoint.state["drafts"])
+                # The independent checker gets only the claims and numbered
+                # windows. It can look up a missing caller, but cannot approve.
+                server.calls.clear()
+                server.checking = True
+                issue = dict(path="code.rs", version="head", line=1, detail="P1 check caller")
+                proposed = {**report["review"], "verdict":"block","issues":[issue],
+                            "basis":"do not send the first reviewer's reasoning"}
+                independent = r.Evidence(*commits)
+                independent.initial()
+                checked = r.corroborate(independent, proposed, r.Budget())
+                independent.verify(checked)
+                self.assertEqual(checked["verdict"],"block")
+                self.assertEqual(checked["issues"],[issue])
+                self.assertEqual(checked["evidence"][-1]["path"],"caller.rs")
+                self.assertNotIn(proposed["basis"], str(server.calls))
+                self.assertNotIn("pinned evidence",server.calls[0]["messages"][0]["content"])
+                self.assertNotIn("caller.rs pinned evidence",str(server.calls[0]))
+                self.assertIn("caller.rs pinned evidence",str(server.calls[1]))
+                self.assertEqual(server.calls[0]["max_tokens"], r.CHECK_TOKENS)

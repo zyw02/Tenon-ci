@@ -2,6 +2,8 @@
   "name": "tenon-review-runtime",
   "private": true,
   "dependencies": {
+    "@ai-sdk/deepseek": "3.0.105",
+    "@vscode/ripgrep-linux-x64": "1.18.0",
     "opencode-linux-x64": "1.19.6"
   }
 }
