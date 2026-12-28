@@ -32,7 +32,7 @@
 
 涉及 SDK、宏或插件编译器的变更时，机器人优先读取编译参数、模块入口和宏导出，即使这些文件本次没有修改。评审构建问题时，须核实当前目标实际启用的条件编译分支及依赖。补读同一版本、同一文件时，已提供的完整行不重复计入补读额度。
 
-涉及 Cargo 产物类型或诊断输出时，评审会参考[最小库工程的对照结果](fixtures/cargo.json)。在 Linux x86_64 上安装 `setup.sh` 指定的工具链后，可执行 `python3 -IB fixtures/probe_cargo.py | diff -u fixtures/cargo.json -` 复现。对照程序仅编译自带的固定源码。评审作业仅读取控制仓中版本匹配的结果，实际插件仍需通过 CI。
+涉及 Cargo 产物类型或诊断输出时，评审会参考[最小库工程的对照结果](fixtures/cargo.json)。在 Linux x86_64 上安装对照结果标明的 Cargo 版本后，可执行 `python3 -IB fixtures/probe_cargo.py | diff -u fixtures/cargo.json -` 复现。对照程序仅编译自带的固定源码。评审作业仅读取控制仓中版本匹配的结果，实际插件仍需通过 CI。
 
 机器人准备要求作者修改代码时，会用同一模型新开一轮复核，集中检查这份报告中的所有修改意见。复核只读候选问题和对应版本的带行号源码。遇到 Rust 命令构造，还会按原始行序提供参数分隔符前后的代码。同一提交重新评审时，只带入上次涉及的代码位置。
 
@@ -82,6 +82,6 @@ Actions 中的 `Review lookup` 按原因记录补读条目数，`matched` 表示
 
 ## 维护
 
-- `checkout.sh` 校验来源、提交和合并树，`source-policy.sh` 检查源码目录及验证入口。`required-checks.sh` 定义必跑命令，`setup.sh` 固定工具版本。
+- `checkout.sh` 校验来源、提交和合并树，`source-policy.sh` 检查源码目录及验证入口。`required-checks.sh` 定义必跑命令，`setup.sh` 读取已校验源码中 `rust-toolchain.toml` 声明的精确 Rust 版本，安装对应的 rustfmt 和 clippy，并固定 Node.js 版本。
 - 修改验证入口时，按 `sha256sum verify verification/suites.sh verification/check_layout.py` 的顺序在此仓核准整组三个摘要。旧版和新版可在切换期间并存，禁止混用。切换完成后移除旧组。
 - 控制分支更新后，维护者需要核对并更新合并端信任的提交号。仅来自该版本、对应本轮请求且完整通过的检查可用于合并。

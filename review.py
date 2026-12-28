@@ -23,6 +23,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review_stream import StreamInterrupted, progress, read_stream
 from review_checkpoint import Checkpoint, CHECKPOINT_FILE, can_resume
+from toolchain import MANIFEST as TOOLCHAIN_MANIFEST, channel_from_toml
 
 SOURCE = "https://git.xiling.dev/Tenon/kernel.git"
 REVIEWS = "https://git.xiling.dev/api/v1/repos/Tenon/kernel/pulls/{}/reviews?limit=50"
@@ -482,7 +483,13 @@ class Evidence:
             path = root / "fixtures/cargo.json"
             require(path.resolve() == path and path.is_file(), "invalid public controller path")
             probe = json.loads(path.read_text(encoding="utf-8"))
-            if f"export RUSTUP_TOOLCHAIN={probe['cargo']}" in (root/"setup.sh").read_text().splitlines():
+            if TOOLCHAIN_MANIFEST not in self.trees["head"]:
+                return
+            try:
+                channel = channel_from_toml("\n".join(self.read("head", TOOLCHAIN_MANIFEST)))
+            except ValueError:
+                return
+            if channel == probe["cargo"]:
                 material["controller_cargo_fixture"] = probe
 
     def prefetch(self, material):
@@ -1338,12 +1345,13 @@ empty issues list. Do not include markdown links, user mentions or external acti
 
 def controller_context(changed):
     """Fixed files from the protected workflow. PR paths can never select a host file."""
-    if not any(name == "verify" or name.startswith((".github/", "verification/", "native/dylib/verification/"))
+    if not any(name in ("verify", TOOLCHAIN_MANIFEST) or
+               name.startswith((".github/", "verification/", "native/dylib/verification/"))
                for name in changed):
         return {}
     directory = Path(__file__).resolve().parent
     result = {}
-    for name in (".github/workflows/ci.yml", "setup.sh", "checkout.sh",
+    for name in (".github/workflows/ci.yml", "setup.sh", "toolchain.py", "checkout.sh",
                  "source-policy.sh", "required-checks.sh"):
         path = directory / name
         require(path.resolve() == path and path.is_file(), "invalid public controller path")
