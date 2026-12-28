@@ -1795,10 +1795,18 @@ def assess():
     identity = {"pr":pr, "head":head, "base":base, "nonce":nonce,
                 "run":int(os.environ["GITHUB_RUN_ID"]), "policy":os.environ["GITHUB_SHA"], **binding}
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
-    checkpoint = Checkpoint(identity, attempt, CHECKPOINT_FILE, Path(".review-restore") / CHECKPOINT_FILE)
+    require(attempt == 1, "same-run review retry is unsupported")
+    resume_from = os.environ.get("RESUME_FROM", "")
+    require(not resume_from or re.fullmatch(r"[1-9][0-9]{0,19}", resume_from), "invalid review origin")
+    origin = int(resume_from) if resume_from else None
+    require(origin != identity["run"], "invalid review origin")
+    checkpoint = Checkpoint(identity, attempt, CHECKPOINT_FILE, Path(".review-restore") / CHECKPOINT_FILE,
+                            resume_from=origin)
     assessment = review_change(old, new, prior=prior, checkpoint=checkpoint)
     output = {"schema":2, **identity, "attempt":attempt,
               "model":MODEL, "effort":EFFORT, "thinking":"enabled", **assessment}
+    if origin:
+        output["resumed_from"] = origin
     raw = json.dumps(output, ensure_ascii=False).encode()
     require(len(raw) < 120_000, "oversize verdict")
     Path("decision.json").write_bytes(raw)
@@ -1835,6 +1843,7 @@ if __name__ == "__main__":
             "review account unavailable", "review account check unavailable",
             "invalid response fields", "conflicting verdict", "missing review credential", "invalid inspection plan",
             "incomplete patch coverage", "invalid review checkpoint", "oversize review checkpoint", "missing review checkpoint",
+            "invalid review origin", "same-run review retry is unsupported",
             "source selection token limit reached", "review token limit reached", "unconfirmed thinking mode",
         ) else type(problem).__name__
         causes = {"review stream interrupted": "interrupted", "invalid review stream": "invalid_stream",

@@ -98,11 +98,12 @@ class ConversationTests(unittest.TestCase):
             self.addCleanup(tmp.cleanup)
             self.checkpoint_dir = Path(tmp.name)
         if binding is None:
-            binding = {"run": 29, "head": self.head, "base": self.base}
+            binding = {"run": 28 + attempt, "head": self.head, "base": self.base}
         folder = self.checkpoint_dir / f"review-state-29-{attempt}"
         folder.mkdir()
         previous = self.checkpoint_dir / f"review-state-29-{attempt - 1}" / "review-checkpoint.json"
-        return r.Checkpoint(binding, attempt, folder / "review-checkpoint.json", previous)
+        return r.Checkpoint(binding, 1, folder / "review-checkpoint.json", previous,
+                            resume_from=27 + attempt if attempt > 1 else None)
 
     def run_checkpoint(self, checkpoint, *responses):
         self.open.reset_mock()
@@ -184,7 +185,19 @@ class ConversationTests(unittest.TestCase):
             self.checkpoint(2, {**first.binding, "head":"different"})
         (self.checkpoint_dir / "review-state-29-2").rmdir()
         with self.assertRaisesRegex(ValueError, "missing review checkpoint"):
-            r.Checkpoint(first.binding, 3, first.output, first.output.parent / "missing.json")
+            r.Checkpoint({**first.binding, "run":31}, 1, first.output,
+                         first.output.parent / "missing.json", resume_from=30)
+
+    def test_cross_run_continuation_reads_only_the_requested_parent_artifact(self):
+        first = self.checkpoint()
+        original = self.run_checkpoint(first, reply(report([self.path])))
+        binding = {**first.binding, "run": 30}
+        second = r.Checkpoint(binding, 1, previous=first.output, resume_from=29)
+        result = self.run_checkpoint(second)
+        self.assertEqual(result, original)
+        self.open.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "invalid review checkpoint"):
+            r.Checkpoint(binding, 1, previous=first.output, resume_from=28)
 
     def test_pr27_split_sized_inputs_can_use_the_full_model_output(self):
         budget = r.Budget()

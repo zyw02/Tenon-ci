@@ -1,4 +1,4 @@
-"""Carry verified work across attempts of one protected workflow run."""
+"""Carry verified work into a protected continuation workflow."""
 
 import json
 from pathlib import Path
@@ -18,17 +18,18 @@ def can_resume(document):
 
 
 class Checkpoint:
-    def __init__(self, binding=None, attempt=1, output=None, previous=None):
+    def __init__(self, binding=None, attempt=1, output=None, previous=None, *, resume_from=None):
         self.binding, self.attempt, self.output = binding, attempt, output
         self.state = {"budget": None, "splits": {}, "reports": {}, "drafts": {}, "lookups": {}, "formats": {}}
-        if attempt <= 1:
+        if resume_from is None:
             return
+        expected = (1, {**binding, "run":resume_from}, 1)
         if previous is None or not previous.is_file():
             raise ValueError("missing review checkpoint")
         if previous.is_symlink() or not 0 < previous.stat().st_size <= MAX_BYTES:
             raise ValueError("invalid review checkpoint")
         saved = json.loads(previous.read_bytes())
-        if ((saved["schema"], saved["binding"], saved["attempt"]) != (1, binding, attempt - 1)
+        if ((saved["schema"], saved["binding"], saved["attempt"]) != expected
                 or saved["state"].keys() != self.state.keys()
                 or not all(isinstance(saved["state"][k], dict) for k in ("splits", "reports", "drafts", "lookups", "formats"))):
             raise ValueError("invalid review checkpoint")

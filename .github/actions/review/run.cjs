@@ -62,7 +62,7 @@ async function uploader(dir) {
 
 function reviewerEnv(env) {
   const keep = ['PATH','HOME','LANG','PR','BASE','HEAD_SHA','PLAN','PROOF','CORRELATION',
-    'GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','DEEPSEEK_API_KEY']
+    'GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','RESUME_FROM','DEEPSEEK_API_KEY']
   return {REVIEW_PROGRESS:'1', ...Object.fromEntries(keep.map(k => [k,env[k]]))}
 }
 
@@ -84,10 +84,11 @@ async function main() {
   })
   const start = Date.now()
   const trace = {schema:1, run, attempt, events:[]}
-  const deadlineMinutes = attempt === '1' ? 60 : 25
+  const reviewPass = env.RESUME_FROM ? '2' : '1'
+  const deadlineMinutes = reviewPass === '1' ? 60 : 25
   let deadline = setTimeout(checkDeadline, deadlineMinutes * 60 * 1000)
   function checkDeadline() {
-    const grace = reviewExtension(start, Date.now(), attempt, trace.events.at(-1))
+    const grace = reviewExtension(start, Date.now(), reviewPass, trace.events.at(-1))
     if (grace) deadline = setTimeout(checkDeadline, grace)
     else child.kill('SIGTERM')
   }
