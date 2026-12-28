@@ -1851,6 +1851,8 @@ if __name__ == "__main__":
                   "incomplete review": "invalid_coverage", "citation outside inspected source": "invalid_citation",
                   "invalid response fields": "invalid_fields", "review budget exhausted": "budget",
                   "source selection token limit reached": "token_limit", "review token limit reached": "token_limit",
+                  "missing review checkpoint": "checkpoint_missing", "invalid review checkpoint": "checkpoint_invalid",
+                  "same-run review retry is unsupported": "checkpoint_missing",
                   "review account balance insufficient": "account_error",
                   "review account unavailable": "account_error", "review account check unavailable": "account_error"}
         flags = {causes[message]: 1} if message in causes else {}

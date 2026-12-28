@@ -16,7 +16,7 @@ const keys = new Set(('request turn joint checking changed examined requests inp
   'version path_not_in_tree anchor_not_found anchor_too_long anchor_outside_excerpt unreadable ' +
   'empty_file invalid_count over_limit repeated timeout interrupted eof incomplete_read connection_lost finished ' +
   'invalid_stream invalid_lookup ' +
-  'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error resume_ready token_limit').split(' '))
+  'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error resume_ready token_limit checkpoint_missing checkpoint_invalid').split(' '))
 
 function parse(line) {
   if (line.length > 2048) return
