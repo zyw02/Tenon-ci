@@ -29,7 +29,7 @@ REVIEWS = "https://git.xiling.dev/api/v1/repos/Tenon/kernel/pulls/{}/reviews?lim
 PRIOR = Path(".prior-findings.json")
 ENDPOINT = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
-EFFORT = "high"
+EFFORT = "low"
 # DeepSeek Flash: 1M context and up to 384K completion tokens (including thinking).
 # Resource limits below apply to the whole review, not to slices of a normal PR.
 CONTEXT_WINDOW = 1_048_576
