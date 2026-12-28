@@ -1,0 +1,50 @@
+"""Carry verified work across attempts of one protected workflow run."""
+
+import json
+from pathlib import Path
+
+MAX_BYTES = 4 * 1024 * 1024
+CHECKPOINT_FILE = Path("review-checkpoint.json")
+
+
+def can_resume(document):
+    state = document["state"]
+    budget = state["budget"]
+    if not budget or not any(state[key] for key in ("lookups", "drafts", "reports")):
+        return False
+    # No fresh budget on restart. An interrupted request may already be billed.
+    inputs, outputs = budget["pending"] or (0, 0)
+    return budget["inputs"] > inputs and budget["outputs"] - outputs >= 16384
+
+
+class Checkpoint:
+    def __init__(self, binding=None, attempt=1, output=None, previous=None):
+        self.binding, self.attempt, self.output = binding, attempt, output
+        self.state = {"budget": None, "splits": {}, "reports": {}, "drafts": {}, "lookups": {}, "formats": {}}
+        if attempt <= 1:
+            return
+        if previous is None or not previous.is_file():
+            raise ValueError("missing review checkpoint")
+        if previous.is_symlink() or not 0 < previous.stat().st_size <= MAX_BYTES:
+            raise ValueError("invalid review checkpoint")
+        saved = json.loads(previous.read_bytes())
+        if ((saved["schema"], saved["binding"], saved["attempt"]) != (1, binding, attempt - 1)
+                or saved["state"].keys() != self.state.keys()
+                or not all(isinstance(saved["state"][k], dict) for k in ("splits", "reports", "drafts", "lookups", "formats"))):
+            raise ValueError("invalid review checkpoint")
+        self.state = saved["state"]
+
+    def save(self):
+        if self.output is None:
+            return
+        payload = json.dumps(dict(schema=1, binding=self.binding, attempt=self.attempt,
+                                  state=self.state), ensure_ascii=False, separators=(",", ":")).encode()
+        if len(payload) > MAX_BYTES:
+            raise ValueError("oversize review checkpoint")
+        temporary = self.output.with_suffix(".tmp")
+        temporary.write_bytes(payload)
+        temporary.replace(self.output)
+
+    def record(self, section, key, value):
+        self.state[section][key] = value
+        self.save()
