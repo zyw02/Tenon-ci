@@ -69,6 +69,7 @@ class ConversationTests(unittest.TestCase):
         r.git("init", "-b", "main", "-q")
         (self.root/"caller.rs").write_text("fn called_from_app() {}\n")
         (self.root/"case.rs").write_text("fn regression_case() {}\n")
+        (self.root/r.TOOLCHAIN_MANIFEST).write_text('[toolchain]\nchannel = "1.98.1"\n')
         self.base = self.commit()
         self.path = "code.rs"
         (self.root/self.path).write_text("fn entry_point() {}\n")
@@ -405,8 +406,8 @@ class ConversationTests(unittest.TestCase):
             self.assertIn('189     .arg("--")',lines)
             self.assertLess(lines.index("--crate-type"), lines.index('.arg("--")'))
             fixture = data["controller_cargo_fixture"]
-            self.assertIn("export RUSTUP_TOOLCHAIN="+fixture["cargo"],
-                          (Path(r.__file__).parent/"setup.sh").read_text().splitlines())
+            self.assertEqual(fixture["cargo"],
+                             r.channel_from_toml((self.root/r.TOOLCHAIN_MANIFEST).read_text()))
             plain, dylib, encoded, rendered = fixture["observations"]
             self.assertEqual(plain["crate_types"],["lib"])
             self.assertEqual(dylib["crate_types"],["dylib"])
@@ -533,6 +534,15 @@ class ConversationTests(unittest.TestCase):
         material=json.loads(self.payloads()[0]["messages"][-1]["content"])
         self.assertNotEqual(material["controller_cargo_fixture"]["cargo"],"untrusted")
         self.assertEqual(result["review"]["verdict"],"uncertain")
+
+    def test_cargo_fixture_is_omitted_for_another_pinned_toolchain(self):
+        (self.root/self.path).write_text('let flag = "--message-format=json";\n')
+        (self.root/r.TOOLCHAIN_MANIFEST).write_text('[toolchain]\nchannel = "1.97.1"\n')
+        self.head = self.commit()
+        self.review(reply(report(r.changed_paths(self.base, self.head))))
+        material = json.loads(self.payloads()[0]["messages"][-1]["content"])
+        self.assertNotIn("controller_cargo_fixture", material)
+        self.assertIn("toolchain.py", material["controller_context"])
 
     def test_confirmation_can_publish_a_verified_neighbor_without_copying_raw_source(self):
         (self.root/self.path).write_text("fn entry_point() {}\nfn is_reachable() {}\n")

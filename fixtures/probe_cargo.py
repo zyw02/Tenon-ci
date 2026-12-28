@@ -1,8 +1,7 @@
-"""Regenerate the reference observations with the controller's Cargo. No PR input."""
+"""Regenerate the reference observations with the recorded Cargo version. No PR input."""
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
@@ -12,8 +11,7 @@ TARGET = "x86_64-unknown-linux-gnu"
 
 
 def probe():
-    setup = (HERE.parent / "setup.sh").read_text()
-    version = re.search(r"^export RUSTUP_TOOLCHAIN=([0-9.]+)$", setup, re.M)[1]
+    version = json.loads((HERE / "cargo.json").read_text())["cargo"]
     cargo = Path(subprocess.check_output(
         ["rustup", "which", "--toolchain", version, "cargo"], text=True).strip())
     with tempfile.TemporaryDirectory() as tmp:
@@ -22,7 +20,7 @@ def probe():
                    CARGO_HOME=str(root/"home"), CARGO_NET_OFFLINE="true")
         info = subprocess.check_output([cargo, "-Vv"], env=env, cwd=tmp, text=True)
         if not info.startswith(f"cargo {version} ") or f"host: {TARGET}" not in info:
-            raise SystemExit("Use the Linux x86_64 Cargo toolchain pinned in setup.sh")
+            raise SystemExit("Use the Linux x86_64 Cargo version recorded in fixtures/cargo.json")
         (root/"src").mkdir()
         (root/"Cargo.toml").write_text(
             '[package]\nname="reference"\nversion="0.1.0"\nedition="2024"\n[workspace]\n')
