@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -122,10 +123,21 @@ class ConversationTests(unittest.TestCase):
         joint = report([self.path])
         del joint["inspected"]
         joint["evidence"] = [citation(self.path), {**citation("second.rs"), "line": 7}]
+        def respond(req, **_):
+            document = json.loads(json.loads(req.data)["messages"][-1]["content"])
+            if "groups" in document:
+                return reply(joint)
+            if "changed_files" not in document:
+                raise TimeoutError
+            paths = document["changed_files"]
+            if len(paths) > 1:
+                raise overflow()
+            return reply(report(paths))
+
         first = self.checkpoint()
-        with self.assertRaises(TimeoutError):
-            self.run_checkpoint(first, overflow(), overflow(), reply(report([self.path])),
-                                reply(report(["second.rs"])), reply(joint), TimeoutError())
+        self.open.side_effect = respond
+        with contextlib.redirect_stdout(self.out), self.assertRaises(TimeoutError):
+            r.review_change(self.base, self.head, checkpoint=first)
         self.assertEqual(set(first.state["reports"]), {"10", "11"})
         self.assertEqual(set(first.state["drafts"]), {"joint"})
         payload = first.output.read_text()
@@ -143,6 +155,38 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(result["cross_verdict"], "pass")
         self.assertEqual(result["usage"]["requests"], 7)
         self.assertEqual(set(restored.state["reports"]), {"10", "11", "joint"})
+
+    def test_failed_parallel_section_can_resume_without_repeating_sibling(self):
+        second_path = "second.rs"
+        (self.root/second_path).write_text("fn second() {}\n")
+        self.head = self.commit()
+        first = self.checkpoint()
+        both_started = Barrier(2)
+
+        def fail_one(req, **_):
+            document = json.loads(json.loads(req.data)["messages"][-1]["content"])
+            paths = document["changed_files"]
+            if len(paths) == 2:
+                raise urllib.error.HTTPError(r.ENDPOINT, 400, SENTINEL, {}, io.BytesIO(
+                    b'{"error":{"code":"context_length_exceeded"}}'))
+            both_started.wait(timeout=5)
+            if paths == [second_path]:
+                raise TimeoutError
+            return reply(report(paths))
+
+        self.open.side_effect = fail_one
+        with contextlib.redirect_stdout(self.out), self.assertRaises(TimeoutError):
+            r.review_change(self.base, self.head, checkpoint=first)
+        self.assertEqual(set(first.state["reports"]), {"10"})
+        self.assertTrue(r.can_resume(json.loads(first.output.read_bytes())))
+        joint = report([self.path])
+        del joint["inspected"]
+        joint["evidence"].append(citation(second_path))
+        result = self.run_checkpoint(self.checkpoint(2), reply(report([second_path])), reply(joint))
+        part, final = [json.loads(p["messages"][-1]["content"]) for p in self.payloads()]
+        self.assertEqual(part["changed_files"], [second_path])
+        self.assertEqual(len(final["groups"]), 2)
+        self.assertEqual(result["review"]["verdict"], "pass")
 
     def test_resume_followup_rebuilds_the_same_conversation_from_git(self):
         from test_stream import THINK, ANSWER, stream
@@ -991,9 +1035,30 @@ class ConversationTests(unittest.TestCase):
         agg["evidence"].append(citation("second.rs"))
         again = urllib.error.HTTPError(r.ENDPOINT,400,SENTINEL,{},io.BytesIO(
             b'{"error":{"code":"context_length_exceeded"}}'))
-        result = self.review(error,again,reply(report([self.path],"block")),checked(),
-                             reply(report(["second.rs"])),reply(agg))
-        wide, narrow = self.payloads()[2:4]
+        initial = iter((error, again))
+        simultaneous = Barrier(2)
+
+        def respond(req, **_):
+            payload = json.loads(req.data)
+            document = json.loads(payload["messages"][-1]["content"])
+            if "groups" in document:
+                self.assertEqual(len(document["groups"]), 2)
+                return reply(agg)
+            if "changed_files" not in document:
+                return checked()
+            paths = document["changed_files"]
+            if len(paths) > 1:
+                raise next(initial)
+            simultaneous.wait(timeout=5)
+            return reply(report(paths, "block" if paths == [self.path] else "pass"))
+
+        self.open.reset_mock()
+        self.open.side_effect = respond
+        with contextlib.redirect_stdout(self.out):
+            result = r.review_change(self.base, self.head)
+        wide, narrow, left, right, *_ = self.payloads()
+        self.assertLessEqual(left["max_tokens"] + right["max_tokens"],
+                             r.MAX_COMPLETION_TOTAL - r.FINAL_RESERVE)
         self.assertEqual(wide["messages"], narrow["messages"])
         self.assertGreater(wide["max_tokens"], narrow["max_tokens"])
         self.assertEqual(result["review"]["verdict"],"block")
@@ -1013,6 +1078,20 @@ class ConversationTests(unittest.TestCase):
         b.prompts["1"] = (800000, 103000)
         self.assertEqual(b.estimate("1", 806000), 106000)
         self.assertNotEqual(b.estimate("10", 806000), 106000)
+
+    def test_typo_in_coverage_reviews_only_the_missing_file(self):
+        (self.root/"proof_mutations.py").write_text("print('marker')\n")
+        self.head = self.commit()
+        paths = [self.path, "proof_mutations.py"]
+        draft = report([self.path, "proof_mutations.rs"])
+        result = self.review(reply(draft), reply(report([paths[1]], "uncertain")))
+        self.assertEqual(result["review"]["inspected"], paths)
+        self.assertEqual(result["review"]["verdict"], "uncertain")
+        first, second = [json.loads(p["messages"][-1]["content"]) for p in self.payloads()]
+        self.assertEqual(first["changed_files"], paths)
+        self.assertEqual(second["changed_files"], [paths[1]])
+        self.assertIn("proof_mutations.py", second["patch"])
+        self.assertNotIn("diff --git a/code.rs", second["patch"])
 
     def test_nondecision_or_partial_coverage_fails_without_retries(self):
         with self.assertRaises(ValueError):
