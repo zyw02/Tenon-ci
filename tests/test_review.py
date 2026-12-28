@@ -92,6 +92,89 @@ class ConversationTests(unittest.TestCase):
         return [json.loads(line.removeprefix("Review usage ")) for line in self.out.getvalue().splitlines()
                 if line.startswith("Review usage ")]
 
+    def checkpoint(self, attempt=1, binding=None):
+        if not hasattr(self, "checkpoint_dir"):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            self.checkpoint_dir = Path(tmp.name)
+        if binding is None:
+            binding = {"run": 29, "head": self.head, "base": self.base}
+        folder = self.checkpoint_dir / f"review-state-29-{attempt}"
+        folder.mkdir()
+        previous = self.checkpoint_dir / f"review-state-29-{attempt - 1}" / "review-checkpoint.json"
+        return r.Checkpoint(binding, attempt, folder / "review-checkpoint.json", previous)
+
+    def run_checkpoint(self, checkpoint, *responses):
+        self.open.reset_mock()
+        self.open.side_effect = list(responses)
+        with contextlib.redirect_stdout(self.out):
+            return r.review_change(self.base, self.head, checkpoint=checkpoint)
+
+    def test_resume_joint_citation_repair_keeps_verified_parts_and_spent_budget(self):
+        (self.root/"second.rs").write_text("fn second() {}\n")
+        self.head = self.commit()
+
+        def overflow():
+            return urllib.error.HTTPError(r.ENDPOINT, 400, SENTINEL, {}, io.BytesIO(
+                b'{"error":{"code":"context_length_exceeded"}}'))
+
+        joint = report([self.path])
+        del joint["inspected"]
+        joint["evidence"] = [citation(self.path), {**citation("second.rs"), "line": 7}]
+        first = self.checkpoint()
+        with self.assertRaises(TimeoutError):
+            self.run_checkpoint(first, overflow(), overflow(), reply(report([self.path])),
+                                reply(report(["second.rs"])), reply(joint), TimeoutError())
+        self.assertEqual(set(first.state["reports"]), {"10", "11"})
+        self.assertEqual(set(first.state["drafts"]), {"joint"})
+        payload = first.output.read_text()
+        self.assertNotIn(HIDDEN, payload)
+        self.assertNotIn(SENTINEL, payload)
+        self.assertTrue(r.can_resume(json.loads(payload)))
+
+        restored = self.checkpoint(2)
+        fix = dict(version="head", path="second.rs", line=1, quote="fn second() {}")
+        result = self.run_checkpoint(restored, reply({"citations": [fix]}))
+        request, = self.payloads()
+        self.assertEqual(request["max_tokens"], r.CITATION_TOKENS)
+        self.assertEqual(result["review"]["verdict"], "pass")
+        self.assertEqual(result["review"]["inspected"], [self.path, "second.rs"])
+        self.assertEqual(result["cross_verdict"], "pass")
+        self.assertEqual(result["usage"]["requests"], 7)
+        self.assertEqual(set(restored.state["reports"]), {"10", "11", "joint"})
+
+    def test_resume_followup_rebuilds_the_same_conversation_from_git(self):
+        from test_stream import THINK, ANSWER, stream
+
+        first = self.checkpoint()
+        with self.assertRaises(r.StreamInterrupted):
+            self.run_checkpoint(first, reply(self.read), stream(THINK + ANSWER))
+        self.assertIn("1", first.state["lookups"])
+        lost = self.payloads()[-1]
+        restored = self.checkpoint(2)
+        result = self.run_checkpoint(restored, reply(report([self.path])))
+        received, = self.payloads()
+        self.assertEqual(received["messages"], lost["messages"])
+        self.assertLess(received["max_tokens"], lost["max_tokens"])
+        self.assertEqual(result["usage"]["requests"], 3)
+        self.assertEqual(result["usage"]["lookups"], 1)
+
+    def test_resume_rejects_wrong_identity_and_missing_attempt(self):
+        first = self.checkpoint()
+        self.run_checkpoint(first, reply(report([self.path])))
+        with self.assertRaisesRegex(ValueError, "invalid review checkpoint"):
+            self.checkpoint(2, {**first.binding, "head":"different"})
+        (self.checkpoint_dir / "review-state-29-2").rmdir()
+        with self.assertRaisesRegex(ValueError, "missing review checkpoint"):
+            r.Checkpoint(first.binding, 3, first.output, first.output.parent / "missing.json")
+
+    def test_pr27_split_sized_inputs_can_use_the_full_model_output(self):
+        budget = r.Budget()
+        for label, size, usage in (("10", 1_763_710, 554_957), ("11", 2_025_267, 579_098)):
+            estimate = budget.estimate(label, size)
+            self.assertGreaterEqual(r.CONTEXT_WINDOW - estimate - 1024, r.REPORT_TOKENS)
+            self.assertGreaterEqual(r.CONTEXT_WINDOW - usage, r.REPORT_TOKENS)
+
     def test_one_request_contains_entire_large_change(self):
         for n in range(87):
             (self.root/f"part{n:02}.rs").write_text("fn extra() {}\n")
@@ -126,7 +209,7 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("called_from_app",lost["messages"][-1]["content"])
         self.assertNotIn(HIDDEN,json.dumps(recovered)+self.out.getvalue())
         self.assertEqual(lost["max_tokens"],r.REPORT_TOKENS)
-        self.assertEqual(recovered["max_tokens"],r.MAX_COMPLETION_TOTAL-73121-r.REPORT_TOKENS)
+        self.assertEqual(recovered["max_tokens"],r.MAX_COMPLETION_TOTAL-73121-r.REPORT_TOKENS-r.FINAL_RESERVE)
         self.assertEqual(result["review"]["verdict"],"pass")
         usage=result["usage"]
         self.assertEqual((usage["requests"],usage["responses"],usage["lookups"]),(3,2,1))
@@ -529,7 +612,7 @@ class ConversationTests(unittest.TestCase):
     def test_format_retry_obeys_the_shared_token_budget(self):
         with patch.object(r,"MAX_COMPLETION_TOTAL",700):
             self.review(raw_reply("bad syntax", outputs=600), reply(report([self.path]), outputs=100))
-        self.assertEqual([p["max_tokens"] for p in self.payloads()], [700, 100])
+        self.assertEqual([p["max_tokens"] for p in self.payloads()], [613, 13])
         with patch.object(r,"MAX_COMPLETION_TOTAL",600), self.assertRaisesRegex(ValueError,"budget"):
             self.review(raw_reply("bad syntax", outputs=600))
         self.assertEqual(self.open.call_count, 3)
@@ -828,9 +911,9 @@ class ConversationTests(unittest.TestCase):
         self.assertNotIn(HIDDEN, self.out.getvalue())
 
     def test_widen_only_once_if_actual_input_leaves_room(self):
-        (self.root/self.path).write_text("line\n"*243_000)
+        (self.root/self.path).write_text("line\n"*450_000)
         self.head = self.commit()
-        cut = reply({}, reason="length", inputs=320_000, outputs=304_000, thinking=303_999)
+        cut = reply({}, reason="length", inputs=320_000, outputs=100_000, thinking=99_999)
         self.review(cut, reply(report([self.path])))
         first, second = self.payloads()
         self.assertLess(first["max_tokens"], second["max_tokens"])
@@ -856,7 +939,7 @@ class ConversationTests(unittest.TestCase):
     def test_budget_is_shared_and_unused_capacity_is_not_billed_twice(self):
         with patch.object(r,"MAX_COMPLETION_TOTAL",999):
             self.review(reply(self.read, outputs=600), reply(report([self.path]), outputs=300))
-        self.assertEqual([p["max_tokens"] for p in self.payloads()], [999,399])
+        self.assertEqual([p["max_tokens"] for p in self.payloads()], [875,275])
         with patch.object(r,"MAX_COMPLETION_TOTAL",600), self.assertRaisesRegex(ValueError,"budget"):
             self.review(reply(self.read, outputs=600))
         self.assertEqual(self.open.call_count,3)

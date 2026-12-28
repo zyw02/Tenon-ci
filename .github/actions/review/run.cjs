@@ -16,7 +16,7 @@ const keys = new Set(('request turn joint checking changed examined requests inp
   'version path_not_in_tree anchor_not_found anchor_too_long anchor_outside_excerpt unreadable ' +
   'empty_file invalid_count over_limit repeated timeout interrupted eof incomplete_read connection_lost finished ' +
   'invalid_stream invalid_lookup ' +
-  'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error').split(' '))
+  'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error resume_ready token_limit').split(' '))
 
 function parse(line) {
   if (line.length > 2048) return
@@ -77,6 +77,8 @@ async function main() {
     child.once('close', code => resolve(code ?? 1))
   })
   const start = Date.now()
+  const deadlineMinutes = attempt === '1' ? 60 : 25
+  const deadline = setTimeout(() => child.kill('SIGTERM'), deadlineMinutes * 60 * 1000)
   const trace = {schema:1, run, attempt, events:[]}
   let last = 0, published = 0, busy, dir, tool, lastPhase
   try {
@@ -122,6 +124,7 @@ async function main() {
   }, 2000)
   const code = await finished
   clearInterval(timer)
+  clearTimeout(deadline)
   // Always propagate the Python exit code, even on malformed replies or network interruptions.
   process.exitCode = code
   await busy
