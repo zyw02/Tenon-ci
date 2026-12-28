@@ -1659,19 +1659,19 @@ def repair_citations(ev, report, invalid, budget):
 
 def verify_coverage(ev, row, budget, batch):
     expected, inspected = set(ev.changed), set(row["inspected"])
-    if expected == inspected and len(row["inspected"]) == len(expected):
+    if row["inspected"] == ev.changed:
         return row
     missing = [name for name in ev.changed if name not in inspected]
-    limit = min(8, max(1, len(expected) // 20))
-    require(inspected & expected and len(missing) <= limit and len(inspected - expected) <= limit
-            and len(row["inspected"]) == len(inspected), "incomplete review")
+    matched = len(expected & inspected)
+    print("Review coverage " + compact(dict(batch=batch, changed=len(expected), matched=matched,
+          missing=len(missing), unknown=len(inspected - expected),
+          duplicates=len(row["inspected"]) - len(inspected))), flush=True)
     if not missing:
-        # Exact coverage is still present. Drop extra paths only from its manifest.
+        # All expected paths were reported. Keep the canonical Git manifest.
         return {**row, "inspected":ev.changed}
-    require(not batch.startswith("gap"), "incomplete review")
-    progress.send("covering", request=budget.request, examined=len(expected & inspected), changed=len(expected))
-    print("Review coverage repair " + compact(dict(batch=batch, missing=len(missing),
-          unknown=len(inspected - expected))), flush=True)
+    # Review only the unconfirmed Git paths, using the original review budget.
+    require(matched and not batch.startswith("gap"), "incomplete review")
+    progress.send("covering", request=budget.request, examined=matched, changed=len(expected))
     label = "gap" + batch
     child = Evidence(ev.base, ev.head, missing, parent=ev)
     checkpoint = budget.checkpoint

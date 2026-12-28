@@ -1112,6 +1112,31 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("proof_mutations.py", second["patch"])
         self.assertNotIn("diff --git a/code.rs", second["patch"])
 
+    def test_large_coverage_gap_reuses_original_review_and_checks_remaining_paths(self):
+        for i in range(89):
+            (self.root/f"plugin_{i:02}.rs").write_text(f"fn plugin_{i:02}() {{}}\n")
+        self.head = self.commit()
+        paths = r.changed_paths(self.base, self.head)
+        inspected, missing = paths[:36], paths[36:]
+        draft = reply(report(inspected))
+        supplement = reply(report(missing, "uncertain"))
+        result = self.review(draft, supplement)
+        self.assertEqual(result["review"]["inspected"], paths)
+        self.assertEqual(result["review"]["verdict"], "uncertain")
+        first, second = [json.loads(p["messages"][-1]["content"]) for p in self.payloads()]
+        self.assertEqual(first["changed_files"], paths)
+        self.assertEqual(second["changed_files"], missing)
+        self.assertNotIn("diff --git a/code.rs", second["patch"])
+        self.assertIn('"matched":36,"missing":54', self.out.getvalue())
+
+    def test_incomplete_gap_report_cannot_approve(self):
+        for name in ("first.rs", "second.rs"):
+            (self.root/name).write_text("fn example() {}\n")
+        self.head = self.commit()
+        with self.assertRaisesRegex(ValueError, "incomplete review"):
+            self.review(reply(report([self.path])), reply(report(["first.rs"])))
+        self.assertEqual(self.open.call_count, 2)
+
     def test_nondecision_or_partial_coverage_fails_without_retries(self):
         with self.assertRaises(ValueError):
             self.review(reply(report(["unrelated.rs"])))
