@@ -11,7 +11,7 @@ case "${1:-}" in
             export CARGO_TARGET_DIR="$PWD/target/verify-build/adapter"
             export PATH="${PLUGIN_SDK_NODE%/*}:$PATH"
             cargo check --manifest-path adapter/Cargo.toml --locked --workspace --all-targets
-            cargo test --manifest-path adapter/Cargo.toml --locked -p aios-adapter-interop --all-targets
+            cargo test --manifest-path adapter/interop/Cargo.toml --locked --all-targets
         fi
         ;;
     interop)
