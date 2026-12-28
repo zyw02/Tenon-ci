@@ -260,7 +260,7 @@ class ConversationTests(unittest.TestCase):
         request, = self.payloads()
         self.assertEqual(len(paths), 88)
         self.assertEqual(request["max_tokens"], 393216)
-        self.assertEqual(request["reasoning_effort"], "high")
+        self.assertEqual(request["reasoning_effort"], "low")
         self.assertEqual(request["thinking"], {"type": "enabled"})
         data = json.loads(request["messages"][-1]["content"])
         raw = r.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U6", self.base, self.head)
