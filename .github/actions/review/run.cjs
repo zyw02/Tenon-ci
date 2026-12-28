@@ -66,6 +66,12 @@ function reviewerEnv(env) {
   return {REVIEW_PROGRESS:'1', ...Object.fromEntries(keep.map(k => [k,env[k]]))}
 }
 
+function reviewExtension(start, now, attempt, latest) {
+  if (!['thinking','writing'].includes(latest?.phase) || now - latest.at > 45000) return 0
+  const hardLimit = (attempt === '1' ? 110 : 45) * 60 * 1000
+  return Math.max(0, Math.min(5 * 60 * 1000, start + hardLimit - now))
+}
+
 async function main() {
   const env = reviewerEnv(process.env)
   delete process.env.DEEPSEEK_API_KEY
@@ -77,9 +83,14 @@ async function main() {
     child.once('close', code => resolve(code ?? 1))
   })
   const start = Date.now()
-  const deadlineMinutes = attempt === '1' ? 60 : 25
-  const deadline = setTimeout(() => child.kill('SIGTERM'), deadlineMinutes * 60 * 1000)
   const trace = {schema:1, run, attempt, events:[]}
+  const deadlineMinutes = attempt === '1' ? 60 : 25
+  let deadline = setTimeout(checkDeadline, deadlineMinutes * 60 * 1000)
+  function checkDeadline() {
+    const grace = reviewExtension(start, Date.now(), attempt, trace.events.at(-1))
+    if (grace) deadline = setTimeout(checkDeadline, grace)
+    else child.kill('SIGTERM')
+  }
   let last = 0, published = 0, busy, dir, tool, lastPhase
   try {
     dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'review-progress-'))
@@ -132,5 +143,5 @@ async function main() {
   await busy
   console.log('Progress snapshots published: '+published+'; review wall time (s): '+Math.round((Date.now()-start)/1000))
 }
-module.exports = {parse, reviewerEnv, uploader}
+module.exports = {parse, reviewerEnv, uploader, reviewExtension}
 if (require.main === module) main().catch(() => { process.exitCode=1 })
