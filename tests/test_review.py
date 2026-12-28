@@ -297,13 +297,13 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("按需在源码目录运行 `./verify formal`", (Path(r.__file__).parent/"README.md").read_text())
         self.assertNotIn("./verify formal", context[".github/workflows/ci.yml"])
         self.assertIn("./verify check", context[".github/workflows/ci.yml"])
-        self.assertIn("entrypoints.sha256", context)
+        self.assertIn("required-checks.sh", context)
         self.assertEqual(result["review"]["verdict"], "block")
         self.assertEqual(result["usage"]["requests"], 2)
         self.assertNotIn("patch", second)
 
     def test_verification_scoping_and_nonverification_cost(self):
-        self.assertIn("entrypoints.sha256", r.controller_context(["native/dylib/verification/check.py"]))
+        self.assertIn("required-checks.sh", r.controller_context(["native/dylib/verification/check.py"]))
         self.assertEqual(r.controller_context(["README.md", "src/verify.rs"]), {})
         self.review(reply(report([self.path], "block")), checked())
         for call in self.payloads():

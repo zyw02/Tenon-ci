@@ -98,6 +98,9 @@ jobs:
         run: bash ../control/source-policy.sh
       - name: Prepare pinned tools
         run: bash control/setup.sh check
+      - name: Run required Rust and SDK checks
+        working-directory: kernel
+        run: bash ../control/required-checks.sh check
       - name: Run check suite
         working-directory: kernel
         run: |
@@ -131,6 +134,9 @@ jobs:
         run: bash ../control/source-policy.sh
       - name: Prepare pinned tools
         run: bash control/setup.sh interop
+      - name: Run required dynamic loading checks
+        working-directory: kernel
+        run: bash ../control/required-checks.sh interop
       - name: Run interop suite
         working-directory: kernel
         run: |
@@ -146,5 +152,4 @@ jobs:
           trap 'chmod u+w .' EXIT
           export VERIFY_OFFLINE=1 CARGO_NET_OFFLINE=true
           ./verify interop
-          ./verify benchmark
           test ! -e target

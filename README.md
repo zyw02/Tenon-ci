@@ -4,11 +4,13 @@
 
 | 触发方式 | 执行内容 |
 | --- | --- |
-| `ci` | 校验 PR 提交或队列合并树，分别运行 `./verify check`、`./verify interop`，并检查两插件的千次调用 |
+| `ci` | 校验 PR 提交或队列合并树，执行控制仓定义的必跑检查，再运行 PR 源码中的 `./verify check` 和 `./verify interop` |
 | `review` | 从公开 Git 对象读取本次改动、调用方和测试。评审不执行 PR 代码，报告关联提交、基线及候选源码树 |
 | `main` | 复核已发布提交，在空白 Cargo 缓存中从同一 [源仓库](https://git.xiling.dev/Tenon/kernel) 按提交号拉取依赖，验证独立使用方 |
 
 形式化验证由开发者按需在源码目录运行 `./verify formal`。工具版本和环境配置见 [开发者验证手册](https://git.xiling.dev/Tenon/kernel/src/branch/main/verification/README.md#环境)。自动 PR 检查和主分支检查均无需运行此项。
+
+必跑项包括 Rust 格式、静态检查、工作区测试、适配器工作区检查（若存在）、动态装配和两插件千次调用。修改 kernel 的验证脚本时，同一个 PR 即可运行完整 CI。调整必跑项须在 Tenon-ci 评审。CI 使用独立的 GitHub 托管运行器，模型凭据仅由独立的只读评审任务使用。
 
 ## 多条 PR 同时提交
 
@@ -76,6 +78,6 @@ Actions 中的 `Review lookup` 按原因记录补读条目数，`matched` 表示
 
 ## 维护
 
-- `checkout.sh` 校验来源、提交和合并树，`source-policy.sh` 检查源码目录及验证入口。工具版本与下载校验值见 `setup.sh`。
+- `checkout.sh` 校验来源、提交和合并树，`source-policy.sh` 检查源码目录及验证入口。`required-checks.sh` 定义必跑命令，`setup.sh` 固定工具版本。
 - 修改验证入口时，按 `sha256sum verify verification/suites.sh verification/check_layout.py` 的顺序在此仓核准整组三个摘要。旧版和新版可在切换期间并存，禁止混用。切换完成后移除旧组。
 - 控制分支更新后，维护者需要核对并更新合并端信任的提交号。仅来自该版本、对应本轮请求且完整通过的检查可用于合并。
