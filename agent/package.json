@@ -1,0 +1,7 @@
+{
+  "name": "tenon-review-runtime",
+  "private": true,
+  "dependencies": {
+    "opencode-linux-x64": "1.19.6"
+  }
+}

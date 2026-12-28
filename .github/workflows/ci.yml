@@ -65,6 +65,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Install pinned OpenCode CLI
+        run: npm ci --prefix agent --ignore-scripts --no-audit --no-fund
       - name: Read Git objects without executing a PR checkout
         run: python3 -I review.py collect
       - name: Locate the original review run

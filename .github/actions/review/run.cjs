@@ -76,7 +76,7 @@ async function main() {
   const env = reviewerEnv(process.env)
   delete process.env.DEEPSEEK_API_KEY
   const run = env.GITHUB_RUN_ID, attempt = env.GITHUB_RUN_ATTEMPT
-  const child = spawn('python3', ['-IB','review.py','assess'], {
+  const child = spawn('python3', ['-IB','review.py','assess','--opencode'], {
     env, stdio:['ignore','inherit','inherit','pipe']})
   const finished = new Promise(resolve => {
     child.once('error', () => resolve(1))

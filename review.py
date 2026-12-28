@@ -44,6 +44,7 @@ JOINT_TOKENS = 64 * 1024
 CITATION_TOKENS = 16 * 1024
 MAX_FORMAT_RETRIES = 2
 ROOT = Path(".source")
+AGENT_BINARY = None
 MAX_FILES = 640
 MAX_BATCHES = 16
 MAX_DIFF = 8 * 1024 * 1024
@@ -1726,6 +1727,12 @@ def discuss(ev, role, material, schema, budget, batch):
         return finish_review(ev, row, schema, budget, batch)
     print("Review evidence " + compact(dict(batch=batch, changed=len(ev.changed),
           files=len({s["path"] for s in material["sources"]}), bytes=len(compact(material).encode()))), flush=True)
+    if AGENT_BINARY and schema is REPORT:
+        import opencode_review
+        row = opencode_review.run(sys.modules[__name__], ev, material, budget, batch, role, AGENT_BINARY)
+        if checkpoint:
+            checkpoint.record("drafts", batch, saved_report(ev, row))
+        return finish_review(ev, row, schema, budget, batch)
     stored = checkpoint.get("lookups", batch) if checkpoint else None
     if stored is not None:
         row = stored["selection"]
@@ -1981,6 +1988,9 @@ if __name__ == "__main__":
     try:
         signal.signal(signal.SIGTERM, stop_for_deadline)
         if sys.argv[1] == "assess":
+            if "--opencode" in sys.argv[2:]:
+                AGENT_BINARY = Path(__file__).resolve().parent / "agent/node_modules/opencode-linux-x64/bin/opencode"
+                require(AGENT_BINARY.is_file(), "missing OpenCode binary")
             progress.active = os.environ.get("REVIEW_PROGRESS") == "1"
             progress.send("account")
             check_availability()
