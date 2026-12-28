@@ -159,6 +159,24 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(result["usage"]["requests"], 3)
         self.assertEqual(result["usage"]["lookups"], 1)
 
+    def test_resume_keeps_valid_reads_and_unresolved_constraints_from_mixed_selection(self):
+        from test_stream import THINK, ANSWER, stream
+
+        read = {"files":[None, *self.read["files"], {"version":"invalid","path":"case.rs","anchor":""}]}
+        first = self.checkpoint()
+        with self.assertRaises(r.StreamInterrupted):
+            self.run_checkpoint(first, reply(read), stream(THINK + ANSWER))
+        prior = self.payloads()[-1]
+        follow = json.loads(prior["messages"][-1]["content"])
+        self.assertEqual(follow["unresolved"], {"fields":1,"version":1})
+        self.assertIn("called_from_app", follow["additional_sources"][0]["lines"])
+
+        restored = self.checkpoint(2)
+        with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
+            self.run_checkpoint(restored, reply(report([self.path])))
+        only, = self.payloads()
+        self.assertEqual(only["messages"], prior["messages"])
+
     def test_resume_rejects_wrong_identity_and_missing_attempt(self):
         first = self.checkpoint()
         self.run_checkpoint(first, reply(report([self.path])))

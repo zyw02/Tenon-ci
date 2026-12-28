@@ -1314,8 +1314,9 @@ def request_turn(ev, role, material, schema, history, batch, budget):
                 budget.usage["lookups"] += 1
                 budget.usage["lookup_counts"] = dict(Counter(budget.usage["lookup_counts"]) + counts)
                 selection = {"files":requests}
-                if budget.checkpoint:
-                    check_shape(row, SELECT)
+                if budget.checkpoint and len(compact(row).encode()) <= MAX_CONTEXT:
+                    # Replay all bounded selections, including failed entries, so the
+                    # follow-up retains the original unresolved evidence constraints.
                     budget.persist()
                     budget.checkpoint.record("lookups", batch, dict(
                         selection=selection, requested=row["files"], room=room))
