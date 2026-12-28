@@ -15,7 +15,7 @@ const keys = new Set(('request turn joint checking part parts changed examined r
   'elapsed_ms cache_hit stopped truncated retries requested resolved matched whole_file fields ' +
   'version path_not_in_tree anchor_not_found anchor_too_long anchor_outside_excerpt unreadable ' +
   'empty_file invalid_count over_limit repeated timeout interrupted eof incomplete_read connection_lost finished ' +
-  'invalid_stream invalid_lookup ' +
+  'invalid_stream invalid_lookup opencode tool_results tool_calls finalizing ' +
   'invalid_json invalid_coverage invalid_citation invalid_fields budget account_error resume_ready token_limit checkpoint_missing checkpoint_invalid').split(' '))
 
 function parse(line) {
@@ -76,7 +76,7 @@ async function main() {
   const env = reviewerEnv(process.env)
   delete process.env.DEEPSEEK_API_KEY
   const run = env.GITHUB_RUN_ID, attempt = env.GITHUB_RUN_ATTEMPT
-  const child = spawn('python3', ['-IB','review.py','assess'], {
+  const child = spawn('python3', ['-IB','review.py','assess','--opencode'], {
     env, stdio:['ignore','inherit','inherit','pipe']})
   const finished = new Promise(resolve => {
     child.once('error', () => resolve(1))
