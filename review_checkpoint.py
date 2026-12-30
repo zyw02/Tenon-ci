@@ -11,7 +11,7 @@ CHECKPOINT_FILE = Path("review-checkpoint.json")
 def can_resume(document):
     state = document["state"]
     budget = state["budget"]
-    if not budget or not any(state[key] for key in ("lookups", "drafts", "reports")):
+    if not budget or not any(state[key] for key in ("lookups", "drafts", "reports", "sessions")):
         return False
     # No fresh budget on restart. An interrupted request may already be billed.
     inputs, outputs = budget["pending"] or (0, 0)
@@ -22,7 +22,7 @@ class Checkpoint:
     def __init__(self, binding=None, attempt=1, output=None, previous=None, *, resume_from=None):
         self.lock = RLock()
         self.binding, self.attempt, self.output = binding, attempt, output
-        self.state = {"budget": None, "splits": {}, "reports": {}, "drafts": {}, "lookups": {}, "formats": {}}
+        self.state = {"budget": None, "splits": {}, "reports": {}, "drafts": {}, "lookups": {}, "formats": {}, "sessions": {}}
         if resume_from is None:
             return
         expected = (1, {**binding, "run":resume_from}, 1)
@@ -33,7 +33,7 @@ class Checkpoint:
         saved = json.loads(previous.read_bytes())
         if ((saved["schema"], saved["binding"], saved["attempt"]) != expected
                 or saved["state"].keys() != self.state.keys()
-                or not all(isinstance(saved["state"][k], dict) for k in ("splits", "reports", "drafts", "lookups", "formats"))):
+                or not all(isinstance(saved["state"][k], dict) for k in ("splits", "reports", "drafts", "lookups", "formats", "sessions"))):
             raise ValueError("invalid review checkpoint")
         self.state = saved["state"]
 
@@ -66,4 +66,6 @@ class Checkpoint:
         with self.lock:
             for section in ("drafts", "lookups"):
                 self.state[section].pop(key, None)
+            self.state["sessions"].pop(key, None)
+            self.state["sessions"].pop("check:" + key, None)
             self.record("reports", key, report)
