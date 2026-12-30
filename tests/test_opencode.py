@@ -14,11 +14,13 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import review as r
 import opencode_review as oc
+import opencode_provider as provider
+from review_session import tool_key
 
 
 class FramesTest(unittest.TestCase):
     def test_restores_each_complete_tool_turn_and_only_that_session(self):
-        session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+        session = provider.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
         history = [dict(role="user", content="go")]
         original = [("id-1","id-2"), ("id-1",), ("id-3",)]
         for turn, ids in enumerate(original):
@@ -33,7 +35,7 @@ class FramesTest(unittest.TestCase):
             source = io.BytesIO(("".join("data: "+json.dumps(f)+"\n\n" for f in frames)+"data: [DONE]\n\n").encode())
             dest = io.BytesIO()
             ceiling = session.budget.allow(200, 100)
-            session.stream(source,SimpleNamespace(wfile=dest),{},500,ceiling,oc.time.monotonic())
+            session.stream(source,SimpleNamespace(wfile=dest),{},500,ceiling,provider.time.monotonic())
             self.assertNotIn(b"fixture-",dest.getvalue())
             self.assertNotIn(b"reasoning_content",dest.getvalue())
             history.append(dict(role="assistant", tool_calls=actions, reasoning_content=""))
@@ -47,7 +49,7 @@ class FramesTest(unittest.TestCase):
                         history[:1]+[history[-2]]+history[2:]):
             with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
                 session.history(variant)
-        other = oc.Session(r, {}, r.Budget(), "check", r.CHECK_ROLE, checking=True)
+        other = provider.Session(r, {}, r.Budget(), "check", r.CHECK_ROLE, checking=True)
         with self.assertRaisesRegex(ValueError, "invalid inspection plan"):
             other.history(history)
         self.assertEqual(other.history(history[:1]),[])
@@ -59,10 +61,10 @@ class FramesTest(unittest.TestCase):
         b = read({"filePath":"head/lib.rs"})
         c = read({"offset":1,"filePath":"head/code.rs"})
         d = read({"filePath":"head/code.rs","offset":100})
-        self.assertFalse(oc.repeated_queries([[a]]))
-        self.assertTrue(oc.repeated_queries([[a],[b],[c]]))
-        self.assertTrue(oc.repeated_queries([[a],[b],[c,b]]))
-        self.assertFalse(oc.repeated_queries([[a],[b],[c,d]]))
+        self.assertFalse(provider.repeated_queries([[a]]))
+        self.assertTrue(provider.repeated_queries([[a],[b],[c]]))
+        self.assertTrue(provider.repeated_queries([[a],[b],[c,b]]))
+        self.assertFalse(provider.repeated_queries([[a],[b],[c,d]]))
 
     def test_compact_correction_does_not_reuse_large_diff_estimate(self):
         budget = r.Budget()
@@ -93,13 +95,13 @@ class FramesTest(unittest.TestCase):
     def test_corrected_read_requires_same_tool_path_version_and_range(self):
         root = Path("/tmp/fixture")
         def key(name, line=12):
-            return oc.tool_key({"tool":"read","state":{"input":{"filePath":name,"offset":line}}}, root)
+            return tool_key({"tool":"read","state":{"input":{"filePath":name,"offset":line}}}, root)
         self.assertEqual(key("head/src/lib.rs"), key("/tmp/fixture/head/src/lib.rs"))
         self.assertNotEqual(key("base/src/lib.rs"), key("head/src/lib.rs"))
         self.assertNotEqual(key("head/src/lib.rs", 4), key("head/src/lib.rs"))
 
     def test_transport_retry_delivers_one_answer_in_the_same_conversation(self):
-        session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+        session = provider.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
         event = dict(model=r.MODEL,
                      choices=[dict(index=0, delta={"reasoning_content":"fixture","content":"{}"}, finish_reason="stop")],
                      usage=dict(prompt_tokens=20,completion_tokens=3))
@@ -108,7 +110,7 @@ class FramesTest(unittest.TestCase):
                     tools=[dict(function=dict(name=name,parameters=dict(properties=dict(filePath={},path={}))))
                            for name in ("read","grep","glob")])
         handler = SimpleNamespace(wfile=io.BytesIO(),start_stream=lambda:None)
-        with patch.object(oc.urllib.request, "build_opener") as opener, patch.object(oc.time, "sleep"), \
+        with patch.object(provider.urllib.request, "build_opener") as opener, patch.object(provider.time, "sleep"), \
                 patch.object(r, "auth_header", return_value="Bearer local-test-credential"):
             opener.return_value.open.side_effect = [ConnectionError(), response]
             session.forward(handler, body)
@@ -133,7 +135,7 @@ class FramesTest(unittest.TestCase):
 
     def test_invalid_roles_and_refusals_never_become_an_answer(self):
         for extra in ({"role":"user"},{"refusal":"refused"},{"function_call":{"name":"read"}}):
-            session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+            session = provider.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
             event = dict(model=r.MODEL, choices=[dict(index=0,delta=dict(content="{}",**extra),finish_reason="stop")])
             source = io.BytesIO(("data: " + json.dumps(event)+"\n\ndata: [DONE]\n\n").encode())
             with self.assertRaisesRegex(ValueError,"invalid review stream"):
@@ -141,7 +143,7 @@ class FramesTest(unittest.TestCase):
             self.assertIsNone(session.answer)
 
     def test_no_implicit_confirmation_of_thinking(self):
-        session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+        session = provider.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
         final = io.BytesIO()
         event = dict(model=r.MODEL, choices=[dict(index=0, delta={"content":"{}"}, finish_reason="stop")],
                      usage=dict(prompt_tokens=20, completion_tokens=3))
@@ -162,7 +164,7 @@ class FramesTest(unittest.TestCase):
         self.assertFalse(budget.agent_can_explore(200000))
 
     def test_interruption_does_not_deliver_partial_tool_call(self):
-        session = oc.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
+        session = provider.Session(r, {"changed_files":["code.rs"]}, r.Budget(), "1", r.JUDGE)
         event = dict(model=r.MODEL, choices=[dict(index=0, delta=dict(tool_calls=[{"index":0}]))])
         src = io.BytesIO(("data: " + json.dumps(event) + "\n\n").encode())
         dest = io.BytesIO()
@@ -174,7 +176,7 @@ class FramesTest(unittest.TestCase):
 
     def test_text_coalescing_preserves_tool_boundaries(self):
         output = io.BytesIO()
-        frames = oc.TextFrames(output)
+        frames = provider.TextFrames(output)
         for _ in range(5000):
             frames.send({"choices":[{"delta":{"reasoning_content":"x"}}]})
         tool = {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}
@@ -256,7 +258,7 @@ class OpenCodeTest(unittest.TestCase):
                 self.assertFalse((Path(source) / "head/link").is_symlink())
             evidence = r.Evidence(*commits)
             # Check the actual pinned CLI, including any background npm work.
-            launch = oc.subprocess.run
+            launch = oc.subprocess.Popen
             def observe(argv, **kwargs):
                 if argv[0] == binary:
                     env = kwargs["env"]
@@ -265,7 +267,7 @@ class OpenCodeTest(unittest.TestCase):
                     env["npm_config_registry"] = f"http://127.0.0.1:{server.server_port}/"
                 return launch(argv, **kwargs)
 
-            with patch.object(oc.subprocess, "run", side_effect=observe), \
+            with patch.object(oc.subprocess, "Popen", side_effect=observe), \
                     patch.object(r, "ENDPOINT", f"http://127.0.0.1:{server.server_port}/chat/completions"), \
                     patch.dict(os.environ, DEEPSEEK_API_KEY="fixture-token-for-testing"):
                 budget = r.Budget()

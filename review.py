@@ -21,6 +21,7 @@ import zlib
 if __name__ == "__main__":
     # Isolated Python (-I) omits the script directory. Only import the pinned controller.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+from review_session import MissingReport
 from review_stream import StreamInterrupted, progress, read_stream
 from review_checkpoint import Checkpoint, CHECKPOINT_FILE, can_resume
 from toolchain import MANIFEST as TOOLCHAIN_MANIFEST, channel_from_toml
@@ -1140,12 +1141,12 @@ def context_error(exc):
         return False
 
 
-def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
+def ask(role, material, schema, limit, *, history=(), batch="1", budget=None, final_only=False):
     auth = auth_header()
     instructions = RULES + "\n" + role + "\nReturn only a JSON object. Use all required fields and no other fields."
     # Keep the first two messages byte-identical across turns. Changing the
     # system message before the full diff invalidates a shared prefix.
-    if schema is REPORT or schema is JOINT:
+    if not final_only and (schema is REPORT or schema is JOINT):
         instructions += READ_SOURCE + json.dumps(SELECT)
     instructions += "\nFinal JSON schema:\n" + json.dumps(schema)
     if schema is REPORT or schema is JOINT:
@@ -1183,6 +1184,8 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
         req = urllib.request.Request(ENDPOINT, data=compact(payload).encode(),
                 headers={"Authorization":auth, "Content-Type":"application/json"})
         ids = dict(request=budget.request, turn=1+len(history)//2, joint=int(schema is JOINT))
+        if final_only:
+            ids.update(finalizing=1)
         if schema in (CHECKS, CITATION_REPAIR):
             ids["checking"] = 1
         progress.send("request", **ids, input_bytes=size, max_tokens=ceiling)
@@ -1254,6 +1257,9 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
     require(reason == "stop", "incomplete review response")
     message = choices[0]["message"]
     content = message.get("content")
+    if (final_only and (content is None or (isinstance(content, str) and not content.strip()))
+            and not any(message.get(k) for k in ("refusal", "tool_calls", "function_call"))):
+        raise MissingReport("empty_writer")
     require(message.get("role") == "assistant" and not message.get("tool_calls")
             and not message.get("function_call") and not message.get("refusal")
             and type(content) is str and content.strip(), "incomplete review response")
@@ -1267,6 +1273,8 @@ def ask(role, material, schema, limit, *, history=(), batch="1", budget=None):
         # Do not salvage fragments or replay arbitrary output to the next request.
         raise MalformedReply("invalid model JSON") from None
     require(auth.removeprefix("Bearer ") not in json.dumps(result, ensure_ascii=False), "invalid response")
+    if final_only:
+        require(not isinstance(result, dict) or "files" not in result, "invalid inspection plan")
     if schema in (SELECT, CHECKS, CITATION_REPAIR):
         try:
             check_shape(result, schema)
@@ -1404,7 +1412,7 @@ evidence is missing, otherwise pass with empty issues. Do not claim to have run 
 SEVERITY = {"pass": 0, "uncertain": 1, "block": 2}
 
 
-def request_turn(ev, role, material, schema, history, batch, budget):
+def request_turn(ev, role, material, schema, history, batch, budget, *, final_only=False):
     """Retry only a malformed answer, preserving all validated reads and the same budget."""
     limit = None
     correction = None
@@ -1416,9 +1424,10 @@ def request_turn(ev, role, material, schema, history, batch, budget):
         material = {**material, "reply_format": saved["feedback"]}
     while True:
         try:
-            row, _ = ask(role, material, schema, limit, history=history, batch=batch, budget=budget)
+            row, _ = ask(role, material, schema, limit, history=history, batch=batch, budget=budget,
+                         final_only=final_only)
             if "files" in row:
-                if history or correction:
+                if history or correction or final_only:
                     print("Review lookup " + compact(dict(batch=batch, reasons={"repeated":1})), flush=True)
                     raise InvalidLookup("repeated")
                 given = material["sources"] + material.get("command_windows", [])
@@ -1540,7 +1549,7 @@ def check_material(ev, draft):
     return data
 
 
-def corroborate(ev, draft, budget):
+def corroborate(ev, draft, budget, owner="1"):
     """Only a verified full review can pass. An objection check cannot issue an approval."""
     if draft["verdict"] != "block":
         return draft
@@ -1562,11 +1571,13 @@ def corroborate(ev, draft, budget):
     while True:
         try:
             room = budget.estimate("check", len(compact(data).encode()) + 8192)
-            if AGENT_BINARY and limit is None and "reply_format" not in data and budget.agent_can_explore(room):
+            if (AGENT_BINARY and limit is None and "reply_format" not in data
+                    and (budget.agent_can_explore(room) or
+                         (budget.checkpoint and budget.checkpoint.get("sessions", "check:" + owner)))):
                 import opencode_review
                 seen = shown.copy()
                 check = opencode_review.run(sys.modules[__name__], ev, data, budget, "check",
-                                            CHECK_ROLE, AGENT_BINARY, shown=seen)
+                                            CHECK_ROLE, AGENT_BINARY, shown=seen, owner=owner)
             else:
                 seen = shown
                 check, _ = ask(CHECK_ROLE, data, CHECKS, limit, budget=budget, batch="check")
@@ -1750,7 +1761,7 @@ def finish_review(ev, row, schema, budget, batch):
     if checkpoint and row["verdict"] == "block":
         # If the independent corroboration fails, retain the validated draft.
         checkpoint.record("drafts", batch, saved_report(ev, row))
-    final = corroborate(ev, row, budget)
+    final = corroborate(ev, row, budget, owner=batch)
     ev.verify(final, joint=schema is JOINT)
     return final
 
@@ -2040,7 +2051,7 @@ if __name__ == "__main__":
         message = str(problem) if isinstance(problem, ValueError) and str(problem) in (
             "invalid review stream", "review stream interrupted",
             "invalid model JSON", "no new source evidence", "review budget exhausted", "model input exceeds context",
-            "single source exceeds model context", "unexpected model", "incomplete review response", "could not verify public Git objects or base moved",
+            "single source exceeds model context", "unexpected model", "incomplete review response", "missing review report", "could not verify public Git objects or base moved",
             "no change evidence", "manual review needed", "no verifiable repository context",
             "incomplete review", "incomplete cross-batch review", "citation outside inspected source", "stale source",
             "input exceeds review limit", "change requires manual review", "non-regular or oversize change",
@@ -2052,7 +2063,7 @@ if __name__ == "__main__":
             "invalid review origin", "same-run review retry is unsupported",
             "source selection token limit reached", "review token limit reached", "unconfirmed thinking mode",
         ) else type(problem).__name__
-        causes = {"review stream interrupted": "interrupted", "invalid review stream": "invalid_stream",
+        causes = {"missing review report": "missing_report", "review stream interrupted": "interrupted", "invalid review stream": "invalid_stream",
                   "invalid inspection plan": "invalid_lookup", "invalid model JSON": "invalid_json",
                   "incomplete review": "invalid_coverage", "citation outside inspected source": "invalid_citation",
                   "invalid response fields": "invalid_fields", "review budget exhausted": "budget",
@@ -2065,7 +2076,7 @@ if __name__ == "__main__":
         if isinstance(problem, StreamInterrupted):
             flags.update(problem.metrics)
         resume_ready = False
-        if isinstance(problem, (TimeoutError, StreamInterrupted, CitationError)):
+        if isinstance(problem, (TimeoutError, StreamInterrupted, CitationError, MissingReport)):
             try:
                 resume_ready = can_resume(json.loads(CHECKPOINT_FILE.read_bytes()))
             except (OSError, ValueError, KeyError, TypeError):
