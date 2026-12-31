@@ -112,6 +112,7 @@ class Session:
         self.part = getattr(r.progress.lane, "part", 0)
         self.error = None
         self.finished = False
+        self.handoff = None
         self.answer = None
         self.reads = 0
         self.thinking_confirmed = False
@@ -214,29 +215,25 @@ the start of issue detail. Always use an array for inspected and positive intege
             r.progress.send("lookup", request=budget.request, turn=self.turn,
                             opencode=1, tool_results=tool_count, checking=int(self.checking))
             self.reads = tool_count
+        if stop:
+            # End the CLI conversation locally. A tool-bearing history can elicit
+            # another tool fragment even with tool_choice=none. The report stage
+            # gets the original diff and checked Git lines, never this control frame.
+            self.handoff = stop
+            self.finished = True
+            print(f"OpenCode report handoff {self.batch} ({stop}), {tool_count} tool results.", flush=True)
+            handler.start_stream()
+            handler.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+            return
         self.turn += 1
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), r.NoRedirect)
         retried = widened = False
         while True:
-            if "tool_choice" not in payload and stop:
-                # DeepSeek ignores the prior turn context when tools are
-                # removed. Keep the same definitions but forbid further calls.
-                payload["tool_choice"] = "none"
-                payload["response_format"] = {"type":"json_object"}
-                end = ("Return checks for the supplied issues now, in order. Do not request more files. "
-                       "Use unclear if evidence is missing.") if self.checking else r.FINAL_ONLY
-                payload["messages"].append(dict(role="user", content=end))
-                size = len(r.compact(payload).encode())
-                if size > r.MAX_MATERIAL:
-                    raise r.ContextFull("input exceeds review limit")
-                estimate = budget.estimate(self.batch, size)
-                limit = min(limit, max(4096, r.CONTEXT_WINDOW - estimate - 2048))
-                print(f"OpenCode finalizing {self.batch} ({stop}).", flush=True)
             ceiling = budget.allow(estimate, limit, primary=not self.checking)
             self.last_request = budget.request
             payload["max_tokens"] = ceiling
             ids = dict(request=budget.request, turn=self.turn, opencode=1, tool_results=self.reads,
-                       finalizing=int(payload.get("tool_choice") == "none"))
+                       finalizing=0)
             if self.checking:
                 ids["checking"] = 1
             r.progress.send("request", **ids, input_bytes=size, max_tokens=ceiling)
@@ -383,10 +380,7 @@ the start of issue detail. Always use an array for inspected and positive intege
         if finish == "length":
             raise r.Truncated(r.CHECKS if self.checking else r.REPORT, ceiling, inputs)
         r.require(not self.finished or self.thinking_confirmed, "unconfirmed thinking mode")
-        if has_tool and ids.get("finalizing") and not "".join(text).strip():
-            raise MissingReport("late_tool")
-        r.require(has_tool == (finish == "tool_calls") and not (has_tool and ids.get("finalizing")),
-                  "invalid review stream")
+        r.require(has_tool == (finish == "tool_calls"), "invalid review stream")
         if self.finished:
             # Keep only the final answer for validation. CLI display text can
             # be split across multiple events or include earlier explanations.

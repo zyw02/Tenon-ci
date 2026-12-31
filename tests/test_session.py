@@ -112,6 +112,43 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(light.stop_reason(1000,False))
         self.assertEqual(light.stop_reason(1000,True),"repeated_query")
 
+    def test_malformed_return_keeps_diff_and_line_evidence_without_a_new_vote(self):
+        def fragment(_r, _ev, _binary, session, journal):
+            session.turn = 2
+            journal.observe(self.dir, dict(tool="read", state=dict(status="completed",
+                input=dict(filePath="head/a.rs"), output="1: a\n2: not an exact line")))
+            return '{"tool_calls":['
+        with patch.object(oc, "explore", side_effect=fragment), \
+             patch.dict(os.environ, DEEPSEEK_API_KEY=SENTINEL), \
+             patch.object(r.urllib.request, "build_opener") as opener:
+            send = opener.return_value.open
+            send.return_value = reply(report(["a.rs"], "uncertain"))
+            row = oc.run(r,self.ev,self.material,self.budget,"1",r.JUDGE,"no")
+            self.assertEqual(row["verdict"], "uncertain")
+            self.assertEqual(send.call_count, 1)
+            body = json.loads(send.call_args.args[0].data)
+            self.assertNotIn("tools", body)
+            self.assertNotIn(r.READ_SOURCE,body["messages"][0]["content"])
+            packet = json.loads(body["messages"][1]["content"])
+            self.assertEqual(packet["patch"], "diff")
+            self.assertEqual(packet["changed_files"], ["a.rs"])
+            self.assertEqual(packet["additional_sources"][0]["lines"], "1 a")
+            self.assertEqual(packet["report"], '{"tool_calls":[')
+
+    def test_stop_before_first_tool_uses_original_material(self):
+        with patch.object(flow.Exploration,"stop_reason",return_value="report_reserve"), \
+             patch.object(r.urllib.request, "build_opener", side_effect=AssertionError):
+            session = oc.Session(r,self.material,self.budget,"1",r.JUDGE)
+            handler = SimpleNamespace(wfile=io.BytesIO(),start_stream=lambda:None)
+            tools = [dict(function=dict(name=name,parameters=dict(properties={
+                "filePath" if name=="read" else "path":{}}))) for name in ("read","grep","glob")]
+            before = self.budget.calls
+            session.forward(handler, dict(tools=tools,messages=[dict(role="user",content="go")]))
+            self.assertEqual(session.handoff, "report_reserve")
+            self.assertTrue(session.finished)
+            self.assertIsNone(session.answer)
+            self.assertEqual(self.budget.calls, before)
+
     def test_writer_rejects_more_reads(self):
         self.read()
         with patch.dict(os.environ, DEEPSEEK_API_KEY=SENTINEL), \
