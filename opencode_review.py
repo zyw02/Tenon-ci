@@ -139,7 +139,7 @@ def explore(r, ev, binary, session, journal):
         return session.answer
 
 
-def decode(r, raw, ev, budget, batch, checking, turn):
+def decode(r, raw, ev, budget, batch, checking, turn, repair_context):
     r.require(r.auth_header().removeprefix("Bearer ") not in raw, "invalid response")
     if checking:
         try:
@@ -148,7 +148,7 @@ def decode(r, raw, ev, budget, batch, checking, turn):
             raise r.MalformedReply("invalid model JSON") from None
         r.check_shape(row, r.CHECKS)
     else:
-        row = expand_coverage(parse_report(r, raw, budget, batch, turn), ev.changed)
+        row = expand_coverage(parse_report(r, raw, budget, batch, turn, repair_context), ev.changed)
     r.require(r.auth_header().removeprefix("Bearer ") not in r.compact(row), "invalid response")
     return row
 
@@ -167,11 +167,15 @@ def run(r, ev, material, budget, batch, role, binary, *, shown=None, owner=None)
             r.progress.send("retry", request=session.last_request, turn=session.turn, retries=1,
                             finalizing=1, handoff=1, opencode=1, tool_results=journal.count)
         else:
-            budget.current.request = session.last_request
-            journal.publish()
-            print(f"OpenCode completion: {session.turn} turns, {journal.count} tool results, "
-                  f"{len(journal.failed)} unresolved, {len(raw.encode())} report bytes.", flush=True)
-            row = decode(r, raw, ev, budget, batch, checking, session.turn)
+            if session.handoff is None:
+                budget.current.request = session.last_request
+                print(f"OpenCode completion: {session.turn} turns, {journal.count} tool results, "
+                      f"{len(journal.failed)} unresolved, {len(raw.encode())} report bytes.", flush=True)
+                row = decode(r, raw, ev, budget, batch, checking, session.turn,
+                             lambda: journal.material(material))
+                journal.publish()
+            else:
+                r.require(raw is None, "invalid review stream")
     if row is None:
         row = write_report(r, ev, journal, role, material, batch, budget)
         if not checking:
@@ -192,16 +196,20 @@ def unwrap(raw):
     return wrapped[1] if wrapped else raw
 
 
-def parse_report(r, raw, budget, batch, turn):
+def parse_report(r, raw, budget, batch, turn, repair_context=None):
     raw = unwrap(raw)
     try:
         value = json.loads(raw, object_pairs_hook=r.unique_object)
     except json.JSONDecodeError:
         retry = budget.use_format_retry(r.MalformedReply("invalid model JSON"))
         r.progress.send("retry", opencode=1, request=budget.calls, turn=turn, retries=retry, invalid_json=1)
+        packet = repair_context() if repair_context else {}
         fixed, _ = r.ask("Restore strictly valid JSON for the supplied report. Preserve all "
-                         "issues and citations. Return uncertain if ambiguous. No source requests.",
-                         dict(report=raw), r.REPORT, r.CHECK_TOKENS, batch="check", budget=budget)
+                         "issues and citations. Return uncertain if ambiguous. Review the supplied "
+                         "diff and numbered sources, list the exact changed paths inspected and "
+                         "cite evidence. Never approve a malformed report. No source requests.",
+                         dict(**packet, report=raw), r.REPORT, r.CHECK_TOKENS,
+                         batch="check", budget=budget, final_only=True)
         r.require(fixed.get("verdict") in ("block", "uncertain"), "conflicting verdict")
         return fixed
     # An integer unambiguously refers to the numeric index. Never interpret
@@ -217,10 +225,10 @@ def parse_report(r, raw, budget, batch, turn):
         retry = budget.use_format_retry(error)
         r.progress.send("retry", opencode=1, request=budget.calls, turn=turn, retries=retry, invalid_fields=1)
         # Repair syntax only, never permit a weaker verdict.
-        correction = dict(report=value, error=error.diagnostic)
+        correction = dict(repair_context() if repair_context else {}, report=value, error=error.diagnostic)
         fixed, _ = r.ask("Correct the JSON fields only. Keep all findings, paths and citations. "
                          "Do not change the verdict or request files.", correction, r.REPORT,
-                         r.CHECK_TOKENS, batch="check", budget=budget)
+                         r.CHECK_TOKENS, batch="check", budget=budget, final_only=True)
         r.require(fixed.get("verdict") == item.get("verdict")
                   and r.SEVERITY[fixed["verdict"]] >= r.SEVERITY[error.floor], "conflicting verdict")
         return fixed

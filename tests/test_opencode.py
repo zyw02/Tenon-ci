@@ -216,7 +216,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                 summary="checked", basis="caller", evidence=[ref], issues=[])
             result = dict(content=json.dumps(decision))
             finish = "stop"
-        reasoning = "fixture" if finish == "tool_calls" else ""
+        reasoning = "fixture" if finish == "tool_calls" or "tools" not in body else ""
         for delta, reason in [(dict(role="assistant", reasoning_content=reasoning), None),
                               (result, None), ({}, finish)]:
             item = dict(id="chatcmpl-1", model=r.MODEL, created=1, object="chat.completion.chunk",
@@ -282,11 +282,18 @@ class OpenCodeTest(unittest.TestCase):
             self.assertEqual(first["reasoning_effort"], "low")
             self.assertEqual(first["thinking"], {"type":"enabled"})
             self.assertEqual({tool["function"]["name"] for tool in first["tools"]}, {"read","grep","glob"})
-            self.assertEqual(first["tools"], second["tools"])
-            self.assertEqual(second["tool_choice"], "none")
-            self.assertIn("caller.rs pinned evidence", str(second["messages"][-2]))
-            self.assertEqual(second["messages"][-3]["reasoning_content"], "fixture")
-            self.assertIn(r.FINAL_ONLY, second["messages"][-1]["content"])
+            # At the exploration limit a tool-bearing conversation can still
+            # produce a tool fragment. Finish with the complete Git packet.
+            self.assertNotIn("tools", second)
+            self.assertNotIn("tool_choice", second)
+            self.assertEqual([m["role"] for m in second["messages"]], ["system","user"])
+            self.assertIn(r.FINAL_ONLY, second["messages"][0]["content"])
+            packet = json.loads(second["messages"][1]["content"])
+            self.assertEqual(packet["patch"], evidence.patch)
+            self.assertEqual(packet["changed_files"], ["code.rs"])
+            self.assertIn("caller.rs pinned evidence", str(packet["additional_sources"]))
+            self.assertNotIn("reasoning_content", str(second))
+            self.assertEqual(budget.usage["format_retries"], 0)
             # Exercise the same high-level entry point used by the runner,
             # including the real CLI, report and checkpoint bindings.
             server.calls.clear()
